@@ -29,7 +29,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import dagger.hilt.android.AndroidEntryPoint
 import io.homeassistant.companion.android.assist.service.AssistVoiceInteractionService
+import io.homeassistant.companion.android.assist.service.WakeWordListeningUseCase
 import io.homeassistant.companion.android.common.compose.composable.ButtonVariant
 import io.homeassistant.companion.android.common.compose.composable.HAFilledButton
 import io.homeassistant.companion.android.common.compose.theme.HATheme
@@ -38,10 +40,12 @@ import io.homeassistant.companion.android.common.compose.theme.LocalHAColorSchem
 import io.homeassistant.companion.android.common.util.FailFast
 import io.homeassistant.companion.android.developer.catalog.HAComposeCatalogActivity
 import io.homeassistant.companion.android.developer.nfc.DebugNfcTagEmulatorActivity
+import io.homeassistant.companion.android.developer.webrtc.WebRtcDebugActivity
 import io.homeassistant.companion.android.frontend.barcode.ui.BarcodeScanner
 import io.homeassistant.companion.android.loading.LoadingScreen
 import io.homeassistant.companion.android.settings.SettingsActivity
 import io.homeassistant.companion.android.util.enableEdgeToEdgeCompat
+import javax.inject.Inject
 import kotlinx.coroutines.launch
 
 /**
@@ -52,7 +56,11 @@ import kotlinx.coroutines.launch
  * This activity is not meant to be used in production that's why it is only accessible through the debug build type.
  * To avoid any mistakes this activity is only accessible from a shortcut
  */
+@AndroidEntryPoint
 class DevPlaygroundActivity : AppCompatActivity() {
+
+    @Inject
+    lateinit var wakeWordListeningUseCase: WakeWordListeningUseCase
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -60,7 +68,7 @@ class DevPlaygroundActivity : AppCompatActivity() {
 
         setContent {
             HATheme {
-                DevPlayGroundScreen(this)
+                DevPlayGroundScreen(this, wakeWordListeningUseCase)
             }
         }
     }
@@ -69,7 +77,7 @@ class DevPlaygroundActivity : AppCompatActivity() {
 private class DummyException : Throwable()
 
 @Composable
-private fun DevPlayGroundScreen(context: Context? = null) {
+private fun DevPlayGroundScreen(context: Context? = null, wakeWordListeningUseCase: WakeWordListeningUseCase? = null) {
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     var showBarcodeScanner by remember { mutableStateOf(false) }
@@ -134,6 +142,12 @@ private fun DevPlayGroundScreen(context: Context? = null) {
                     },
                 )
                 HAFilledButton(
+                    text = "Start WebRTC debug",
+                    onClick = {
+                        context?.run { startActivity(Intent(this, WebRtcDebugActivity::class.java)) }
+                    },
+                )
+                HAFilledButton(
                     text = "Check VoiceInteractionService",
                     onClick = {
                         context?.let { ctx ->
@@ -154,7 +168,7 @@ private fun DevPlayGroundScreen(context: Context? = null) {
                             ) == PackageManager.PERMISSION_GRANTED
 
                             if (hasPermission) {
-                                AssistVoiceInteractionService.startListening(ctx)
+                                wakeWordListeningUseCase?.startListening()
                                 scope.launch {
                                     snackbarHostState.showSnackbar("Listening for wake word")
                                 }
@@ -169,11 +183,9 @@ private fun DevPlayGroundScreen(context: Context? = null) {
                 HAFilledButton(
                     text = "Stop Wake Word Detection",
                     onClick = {
-                        context?.let { ctx ->
-                            AssistVoiceInteractionService.stopListening(ctx)
-                            scope.launch {
-                                snackbarHostState.showSnackbar("Stopped listening")
-                            }
+                        wakeWordListeningUseCase?.stopListening()
+                        scope.launch {
+                            snackbarHostState.showSnackbar("Stopped listening")
                         }
                     },
                     variant = ButtonVariant.WARNING,

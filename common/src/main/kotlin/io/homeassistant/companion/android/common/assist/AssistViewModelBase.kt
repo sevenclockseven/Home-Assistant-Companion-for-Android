@@ -18,17 +18,23 @@ import io.homeassistant.companion.android.common.data.websocket.impl.entities.As
 import io.homeassistant.companion.android.common.data.websocket.impl.entities.AssistPipelineSttEnd
 import io.homeassistant.companion.android.common.data.websocket.impl.entities.AssistPipelineTtsEnd
 import io.homeassistant.companion.android.common.util.AudioUrlPlayer
-import io.homeassistant.companion.android.common.util.FailFast
 import io.homeassistant.companion.android.common.util.PlaybackState
 import io.homeassistant.companion.android.common.util.VOICE_SAMPLE_RATE
 import io.homeassistant.companion.android.common.util.toAudioBytes
 import io.homeassistant.companion.android.util.UrlUtil
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emptyFlow
@@ -58,11 +64,20 @@ sealed interface AssistEvent {
     data object PlaybackFinished : AssistEvent
 }
 
+/**
+ * Upper bound for the audio sent in a single binary frame (1s at [VOICE_SAMPLE_RATE], 16-bit mono).
+ * Queued chunks are batched into one frame up to this size so a slow send never has to be
+ * repeated once per 10ms chunk.
+ */
+@VisibleForTesting
+internal const val MAX_AUDIO_FRAME_BYTES = VOICE_SAMPLE_RATE * 2
+
 abstract class AssistViewModelBase(
     protected val serverManager: ServerManager,
     protected val audioStrategy: AssistAudioStrategy,
     private val audioUrlPlayer: AudioUrlPlayer,
     application: Application,
+    private val audioDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) : AndroidViewModel(application) {
 
     companion object {
@@ -85,16 +100,16 @@ abstract class AssistViewModelBase(
     protected var recorderProactive = false
 
     /**
-     * Parent job managing the audio recording pipeline. Contains both the producer
-     * (collecting from [AssistAudioStrategy.audioData]) and consumer (forwarding to server).
-     * Joining this job ensures all buffered audio has been sent before cleanup.
+     * Consumer job forwarding buffered audio to the server. It completes once [producerJob]
+     * has finished and every buffered chunk has been sent, so joining it ensures all recorded
+     * audio reached the server.
      */
     private var recorderJob: Job? = null
 
     /**
-     * Child job that collects audio data from [AssistAudioStrategy.audioData] and
-     * buffers them in a channel. Cancelled separately from [recorderJob] to stop
-     * collecting while still allowing the consumer to drain buffered data.
+     * Producer job collecting audio data from [AssistAudioStrategy.audioData] into a channel.
+     * Cancelled separately from [recorderJob] to stop collecting while still allowing the
+     * consumer to drain buffered data.
      */
     private var producerJob: Job? = null
 
@@ -126,6 +141,13 @@ abstract class AssistViewModelBase(
 
     private var currentPathBeingPlayed: String? = null
 
+    /**
+     * Timeout advertised by the server for the current pipeline run, used for TTS playback. With
+     * streaming TTS the media request stays open until the conversation agent has answered.
+     * Null when the server did not advertise one, in which case the player default applies.
+     */
+    private var pipelineTimeout: Duration? = null
+
     /** Whether TTS audio is currently being played back. Updated by playback handlers. */
     protected var isPlayingAudio = false
 
@@ -142,8 +164,7 @@ abstract class AssistViewModelBase(
         onEvent: (AssistEvent) -> Unit,
     ) {
         val isVoice = text == null
-        var job: Job? = null
-        job = viewModelScope.launch {
+        viewModelScope.launch {
             val flow = try {
                 if (isVoice) {
                     serverManager.webSocketRepository(selectedServerId).runAssistPipelineForVoice(
@@ -197,27 +218,31 @@ abstract class AssistViewModelBase(
                     )
 
                     AssistPipelineEventType.RUN_END -> {
-                        stopRecording()
-                        job?.cancel()
+                        stopRecording(sendRecorded = false)
+                        cancel()
                         onEvent(AssistEvent.PipelineEnded)
                     }
 
                     AssistPipelineEventType.ERROR -> if (handleError(event.data as? AssistPipelineError, onEvent)) {
-                        job?.cancel()
+                        cancel()
                     }
 
                     else -> {
                         /*No op*/
                     }
                 }
-            } ?: run {
-                onEvent(AssistEvent.Message.Output(app.getString(R.string.assist_error)))
             }
+            // A run that ended cancelled this job, so getting here means the pipeline could not be
+            // started, or its connection was lost before it ended
+            ensureActive()
+            onEvent(AssistEvent.Message.Output(app.getString(R.string.assist_error)))
         }
     }
 
     private fun handleRunStart(data: AssistPipelineRunStart?, isVoice: Boolean, onEvent: (AssistEvent) -> Unit) {
         if (!isVoice) return
+
+        pipelineTimeout = data.mediaTimeout()
 
         data?.ttsOutput?.let { ttsOutput ->
             val audioPath = ttsOutput.url
@@ -227,7 +252,7 @@ abstract class AssistViewModelBase(
                 stopPlayback()
                 currentPlayAudioJob = viewModelScope.launch {
                     try {
-                        playAudio(audioPath).collect { state ->
+                        playAudio(audioPath, pipelineTimeout).collect { state ->
                             when (state) {
                                 PlaybackState.PLAYING -> isPlayingAudio = true
                                 PlaybackState.STOP_PLAYING -> {
@@ -255,7 +280,8 @@ abstract class AssistViewModelBase(
     }
 
     private fun handleSttEnd(data: AssistPipelineSttEnd?, onEvent: (AssistEvent) -> Unit) {
-        stopRecording()
+        // The server has finished transcribing: anything still queued is useless to it
+        stopRecording(sendRecorded = false)
         data?.sttOutput?.get("text")?.let { text ->
             onEvent(AssistEvent.Message.Input(text as String))
         }
@@ -289,7 +315,7 @@ abstract class AssistViewModelBase(
             if (!audioPath.isNullOrBlank()) {
                 isPlayingAudio = true
                 try {
-                    playAudio(audioPath).first { state -> state == PlaybackState.STOP_PLAYING }
+                    playAudio(audioPath, pipelineTimeout).first { state -> state == PlaybackState.STOP_PLAYING }
                 } finally {
                     isPlayingAudio = false
                 }
@@ -306,12 +332,12 @@ abstract class AssistViewModelBase(
         if (data?.isDuplicatedWakeWord == true) {
             Timber.d("Duplicate wake-up detected, dismissing Assist")
             onEvent(AssistEvent.Dismiss)
-            stopRecording()
+            stopRecording(sendRecorded = false)
             return true
         }
         val errorMessage = data?.message ?: return false
         onEvent(AssistEvent.Message.Error(errorMessage))
-        stopRecording()
+        stopRecording(sendRecorded = false)
         return true
     }
 
@@ -324,51 +350,80 @@ abstract class AssistViewModelBase(
      *
      * Collects from [audioStrategy]'s [AssistAudioStrategy.audioData] flow, converts
      * each [ShortArray] chunk to bytes via [toAudioBytes], and sends them to the server.
+     * Chunks queued while a send is in progress are batched into the next frame, so
+     * throughput adapts to the connection instead of paying one round trip per chunk.
+     *
+     * @param onError called on the main thread when capturing or sending audio fails. A recording
+     * that was stopped or replaced by a new one no longer reports its errors.
+     * @param beforeRecording runs before audio capture starts. Stopping the recording cancels it.
      */
     @VisibleForTesting(otherwise = PROTECTED)
-    fun setupRecorder(onError: (Throwable) -> Unit) {
+    fun setupRecorder(onError: (Throwable) -> Unit, beforeRecording: suspend () -> Unit = {}) {
         Timber.d("Setting up recorder")
-        sttReady = CompletableDeferred()
+        val sttReadyDeferred = CompletableDeferred<Int>()
+        sttReady = sttReadyDeferred
+        val serverId = selectedServerId
+        val audioChannel = Channel<ByteArray>(Channel.UNLIMITED)
+        val reportError: (Throwable) -> Unit = { error ->
+            // Ignored once this recording was stopped or replaced by a new one
+            viewModelScope.launch { if (sttReady === sttReadyDeferred) onError(error) }
+        }
 
-        recorderJob = viewModelScope.launch {
-            val audioChannel = Channel<ByteArray>(Channel.UNLIMITED)
-
-            producerJob = launch {
-                audioStrategy.audioData().catch {
-                    Timber.e(it, "Error collecting audio data")
-                    onError(it)
-                }.collect { samples ->
-                    audioChannel.send(samples.toAudioBytes())
-                }
-            }.apply {
-                invokeOnCompletion {
-                    audioChannel.close()
-                }
+        producerJob = viewModelScope.launch(audioDispatcher) {
+            beforeRecording()
+            audioStrategy.audioData.catch {
+                Timber.e(it, "Error collecting audio data")
+                reportError(it)
+            }.collect { samples ->
+                audioChannel.send(samples.toAudioBytes())
             }
-
-            // Consumer: wait for STT to be ready, then forward all buffered and new data
-            val handlerId = sttReady?.await() ?: run {
-                FailFast.fail { "sttReady not set" }
-                producerJob?.cancel()
+        }.apply {
+            invokeOnCompletion {
                 audioChannel.close()
-                return@launch
             }
+        }
 
+        // Consumer: wait for STT to be ready, then forward all buffered and new data
+        recorderJob = viewModelScope.launch(audioDispatcher) {
+            val handlerId = sttReadyDeferred.await()
             try {
                 for (data in audioChannel) {
-                    serverManager.webSocketRepository(selectedServerId).sendVoiceData(handlerId, data)
+                    serverManager.webSocketRepository(serverId).sendVoiceData(handlerId, audioChannel.drainInto(data))
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Timber.e(e, "Error sending audio data to server")
-                onError(e)
+                reportError(e)
             }
         }
     }
 
+    /**
+     * Returns [first] followed by every chunk already queued in this channel, concatenated into
+     * one frame of at most [MAX_AUDIO_FRAME_BYTES]. Never suspends.
+     */
+    private fun ReceiveChannel<ByteArray>.drainInto(first: ByteArray): ByteArray {
+        val pending = mutableListOf(first)
+        var size = first.size
+        while (size < MAX_AUDIO_FRAME_BYTES) {
+            val next = tryReceive().getOrNull() ?: break
+            pending += next
+            size += next.size
+        }
+        if (pending.size == 1) return first
+
+        val frame = ByteArray(size)
+        var offset = 0
+        for (chunk in pending) {
+            chunk.copyInto(frame, offset)
+            offset += chunk.size
+        }
+        return frame
+    }
+
     @OptIn(ExperimentalCoroutinesApi::class)
-    private suspend fun playAudio(path: String): Flow<PlaybackState> {
+    private suspend fun playAudio(path: String, timeout: Duration?): Flow<PlaybackState> {
         return serverManager.connectionStateProvider(selectedServerId).urlFlow().flatMapLatest { urlState ->
             val baseUrl = if (urlState is UrlState.HasUrl) {
                 urlState.url
@@ -376,9 +431,19 @@ abstract class AssistViewModelBase(
                 null
             }
             UrlUtil.handle(baseUrl, path)?.let {
-                audioUrlPlayer.playAudio(it.toString())
+                audioUrlPlayer.playAudio(it.toString(), timeout = timeout)
             } ?: emptyFlow()
         }
+    }
+
+    /**
+     * Timeout advertised by the server for this pipeline run. `run-start` exposes it in seconds
+     * in `runner_data.timeout`; the whole pipeline, including the conversation agent, is expected
+     * to complete within it.
+     */
+    private fun AssistPipelineRunStart?.mediaTimeout(): Duration? {
+        val timeoutSeconds = (this?.runnerData?.get("timeout") as? Number)?.toInt()
+        return timeoutSeconds?.takeIf { it > 0 }?.seconds
     }
 
     protected fun stopRecording(sendRecorded: Boolean = true) {
@@ -417,6 +482,8 @@ abstract class AssistViewModelBase(
     }
 
     private fun clearRecorderState() {
+        producerJob?.cancel()
+        producerJob = null
         recorderJob?.cancel()
         recorderJob = null
         sttReady = null

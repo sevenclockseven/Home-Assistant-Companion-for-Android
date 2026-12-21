@@ -4,8 +4,10 @@ import android.Manifest
 import android.content.pm.ActivityInfo
 import android.util.Rational
 import android.view.View
+import android.view.ViewGroup
 import android.webkit.PermissionRequest as WebViewPermissionRequest
 import android.webkit.WebChromeClient
+import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.activity.result.ActivityResultRegistry
@@ -17,15 +19,26 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTopPositionInRootIsEqualTo
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.AndroidComposeTestRule
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.unit.dp
+import androidx.core.graphics.Insets
+import androidx.core.util.TypedValueCompat.pxToDp
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.children
 import androidx.test.ext.junit.rules.ActivityScenarioRule
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import com.google.zxing.BarcodeFormat
 import com.wifi.improv.ErrorState
 import dagger.hilt.android.testing.HiltAndroidRule
@@ -37,6 +50,7 @@ import io.homeassistant.companion.android.common.data.connectivity.ConnectivityC
 import io.homeassistant.companion.android.common.data.prefs.ScreenOrientation
 import io.homeassistant.companion.android.common.data.servers.ServerManager
 import io.homeassistant.companion.android.database.settings.SettingsDao
+import io.homeassistant.companion.android.frontend.WebViewAction.ApplySafeAreaInsets.Companion.SafeAreaInsets
 import io.homeassistant.companion.android.frontend.barcode.BarcodeScannerUiState
 import io.homeassistant.companion.android.frontend.dialog.FrontendDialog
 import io.homeassistant.companion.android.frontend.error.ErrorActionIntent
@@ -50,11 +64,16 @@ import io.homeassistant.companion.android.frontend.permissions.PermissionRequest
 import io.homeassistant.companion.android.launch.PipReadiness
 import io.homeassistant.companion.android.testing.unit.stringResource
 import io.homeassistant.companion.android.util.FakePermissionResultRegistry
+import io.homeassistant.companion.android.util.HAWebViewClient
+import io.homeassistant.companion.android.util.HISTORY_CHANGED_LISTENER
 import io.homeassistant.companion.android.util.compose.webview.HA_WEBVIEW_TAG
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.mockkStatic
+import io.mockk.unmockkStatic
 import io.mockk.verify
 import junit.framework.TestCase.assertTrue
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -67,7 +86,15 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+
+private const val STATUS_BAR_HEIGHT_PX = 48
+private const val NAVIGATION_BAR_HEIGHT_PX = 24
+private const val IME_HEIGHT_PX = 300
+
+/** Tolerance in dp for position assertions derived from px-to-dp conversion rounding. */
+private const val POSITION_TOLERANCE_DP = 1f
 
 @RunWith(RobolectricTestRunner::class)
 @Config(application = HiltTestApplication::class)
@@ -116,7 +143,7 @@ class FrontendScreenTest {
                     serverId = 1,
                     url = "https://example.com",
                     error = error,
-                    actions = errorActions(error, isInternalConnection = false),
+                    actions = errorActions(error),
                 ),
                 errorStateProvider = FakeConnectionErrorStateProvider(url = "https://example.com", error = error),
                 onErrorAction = { action = it },
@@ -127,9 +154,10 @@ class FrontendScreenTest {
 
             onNodeWithText(stringResource(commonR.string.error_connection_failed)).assertIsDisplayed()
             onNodeWithText(stringResource(commonR.string.webview_error_HOST_LOOKUP)).assertIsDisplayed()
-            // The external-connection actions refresh the external URL.
-            onNodeWithText(stringResource(commonR.string.refresh_external)).performScrollTo().performClick()
-            assertEquals(ErrorActionIntent.Refresh, action)
+            onNodeWithText(stringResource(commonR.string.refresh), substring = true)
+                .performScrollTo()
+                .performClick()
+            assertEquals(ErrorActionIntent.RefreshWhenReachable, action)
         }
     }
 
@@ -142,7 +170,6 @@ class FrontendScreenTest {
 
             assertIsLoading(false)
             onNodeWithText(stringResource(commonR.string.error_connection_failed)).assertDoesNotExist()
-            onNodeWithText(stringResource(commonR.string.retry)).assertDoesNotExist()
             onNodeWithText(stringResource(commonR.string.block_insecure_title)).assertDoesNotExist()
             onNodeWithTag(HA_WEBVIEW_TAG).assertIsDisplayed()
         }
@@ -499,6 +526,232 @@ class FrontendScreenTest {
         prefsRepository = mockk(relaxed = true),
     )
 
+    @Test
+    fun `Given resolved URL when WebView is set up then history is observed once before the first loadUrl`() {
+        val firstUrl = "https://example.com"
+        val secondUrl = "https://example.com/other"
+        // The screen creates its own WebView, which cannot be mocked to verify the call order. Each registration
+        // records instead what the WebView had loaded at that moment: null as long as loadUrl was not called.
+        val loadedUrlAtListenerRegistration = mutableListOf<String?>()
+        val loadedUrlAtScriptRegistration = mutableListOf<String?>()
+        var webView: WebView? = null
+        mockkStatic(WebViewFeature::class, WebViewCompat::class)
+        try {
+            every { WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) } returns true
+            every { WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER) } returns true
+            every { WebViewCompat.addWebMessageListener(any(), HISTORY_CHANGED_LISTENER, any(), any()) } answers {
+                webView = firstArg()
+                loadedUrlAtListenerRegistration += shadowOf(firstArg<WebView>()).lastLoadedUrl
+            }
+            every { WebViewCompat.addDocumentStartJavaScript(any(), any(), any()) } answers {
+                loadedUrlAtScriptRegistration += shadowOf(firstArg<WebView>()).lastLoadedUrl
+                mockk()
+            }
+            val webViewClient = HAWebViewClient(
+                keyChainRepository = mockk(relaxed = true),
+                clientCertProvider = mockk(relaxed = true),
+                currentUrlFlow = MutableStateFlow(firstUrl),
+                onFrontendError = {},
+                onCrash = null,
+                onUrlIntercepted = null,
+                onPageFinished = null,
+                onReceivedHttpAuthRequest = null,
+                onCanGoBackChanged = {},
+            )
+            val viewState = mutableStateOf<FrontendViewState>(
+                FrontendViewState.Content(serverId = 1, url = firstUrl),
+            )
+            composeTestRule.setContent {
+                FrontendScreenContent(
+                    viewState = viewState.value,
+                    getWebViewClient = { webViewClient },
+                    webChromeClient = WebChromeClient(),
+                    frontendJsCallback = FrontendJsBridge.noOp,
+                    onBlockInsecureRetry = {},
+                    onOpenExternalLink = {},
+                    onBlockInsecureHelpClick = {},
+                    onOpenSettings = {},
+                    onChangeSecurityLevel = {},
+                    onOpenLocationSettings = {},
+                    onConfigureHomeNetwork = { _ -> },
+                    onSecurityLevelHelpClick = {},
+                    onShowSnackbar = { _, _ -> true },
+                    onWebViewCreationFailed = {},
+                )
+            }
+
+            composeTestRule.runOnIdle {
+                assertEquals(listOf<String?>(null), loadedUrlAtListenerRegistration)
+                assertEquals(listOf<String?>(null), loadedUrlAtScriptRegistration)
+                assertEquals(firstUrl, shadowOf(webView).lastLoadedUrl)
+            }
+
+            viewState.value = FrontendViewState.Content(serverId = 1, url = secondUrl)
+
+            composeTestRule.runOnIdle {
+                assertEquals(secondUrl, shadowOf(webView).lastLoadedUrl)
+                assertEquals(1, loadedUrlAtListenerRegistration.size)
+                assertEquals(1, loadedUrlAtScriptRegistration.size)
+            }
+        } finally {
+            unmockkStatic(WebViewFeature::class, WebViewCompat::class)
+        }
+    }
+
+    @Test
+    fun `Given autoplay preference enabled before the WebView exists when the screen starts then the URL is loaded once with it applied and not reloaded`() {
+        val url = "https://example.com"
+        var urlLoads = 0
+        setFrontendScreenWithAutoPlay(url = url, autoPlayVideoEnabled = { true }, prepareUrlLoad = { urlLoads++ })
+
+        composeTestRule.runOnIdle {
+            val webView = findWebView()
+            assertEquals(url, shadowOf(webView).lastLoadedUrl)
+            assertEquals(1, urlLoads)
+            assertFalse(webView.settings.mediaPlaybackRequiresUserGesture)
+            assertEquals(0, shadowOf(webView).reloadInvocations)
+        }
+    }
+
+    @Test
+    fun `Given autoplay preference not read yet when it arrives and the URL load then suspends then the empty WebView is not reloaded`() {
+        val url = "https://example.com"
+        val autoPlayState = mutableStateOf<Boolean?>(null)
+        val prepareUrlLoadGate = CompletableDeferred<Unit>()
+        setFrontendScreenWithAutoPlay(
+            url = url,
+            autoPlayVideoEnabled = { autoPlayState.value },
+            prepareUrlLoad = { prepareUrlLoadGate.await() },
+        )
+
+        autoPlayState.value = true
+
+        composeTestRule.runOnIdle {
+            val webView = findWebView()
+            assertNull(shadowOf(webView).lastLoadedUrl)
+            assertEquals(0, shadowOf(webView).reloadInvocations)
+        }
+
+        composeTestRule.runOnIdle { prepareUrlLoadGate.complete(Unit) }
+
+        composeTestRule.runOnIdle {
+            val webView = findWebView()
+            assertEquals(url, shadowOf(webView).lastLoadedUrl)
+            assertFalse(webView.settings.mediaPlaybackRequiresUserGesture)
+            assertEquals(0, shadowOf(webView).reloadInvocations)
+        }
+    }
+
+    @Test
+    fun `Given autoplay preference not read yet when it arrives then the URL is loaded once with it applied and not reloaded`() {
+        val url = "https://example.com"
+        val autoPlayState = mutableStateOf<Boolean?>(null)
+        setFrontendScreenWithAutoPlay(url = url, autoPlayVideoEnabled = { autoPlayState.value })
+
+        composeTestRule.runOnIdle {
+            assertNull(shadowOf(findWebView()).lastLoadedUrl)
+        }
+
+        autoPlayState.value = true
+
+        composeTestRule.runOnIdle {
+            val webView = findWebView()
+            assertEquals(url, shadowOf(webView).lastLoadedUrl)
+            assertFalse(webView.settings.mediaPlaybackRequiresUserGesture)
+            assertEquals(0, shadowOf(webView).reloadInvocations)
+        }
+    }
+
+    @Test
+    fun `Given a loaded page when autoplay preference changes then it is applied and the page is reloaded`() {
+        val url = "https://example.com"
+        val autoPlayState = mutableStateOf<Boolean?>(false)
+        var urlLoads = 0
+        setFrontendScreenWithAutoPlay(
+            url = url,
+            autoPlayVideoEnabled = { autoPlayState.value },
+            prepareUrlLoad = { urlLoads++ },
+        )
+
+        composeTestRule.runOnIdle {
+            val webView = findWebView()
+            assertEquals(url, shadowOf(webView).lastLoadedUrl)
+            assertTrue(webView.settings.mediaPlaybackRequiresUserGesture)
+            assertEquals(0, shadowOf(webView).reloadInvocations)
+        }
+
+        autoPlayState.value = true
+
+        composeTestRule.runOnIdle {
+            val webView = findWebView()
+            assertFalse(webView.settings.mediaPlaybackRequiresUserGesture)
+            assertEquals(1, shadowOf(webView).reloadInvocations)
+            assertEquals(1, urlLoads)
+        }
+    }
+
+    @Test
+    fun `Given a suspended URL load when autoplay preference changes then the load uses the new value`() {
+        val url = "https://example.com"
+        val autoPlayState = mutableStateOf<Boolean?>(false)
+        val prepareUrlLoadGate = CompletableDeferred<Unit>()
+        setFrontendScreenWithAutoPlay(
+            url = url,
+            autoPlayVideoEnabled = { autoPlayState.value },
+            prepareUrlLoad = { prepareUrlLoadGate.await() },
+        )
+
+        composeTestRule.runOnIdle {
+            assertNull(shadowOf(findWebView()).lastLoadedUrl)
+        }
+
+        autoPlayState.value = true
+
+        composeTestRule.runOnIdle { prepareUrlLoadGate.complete(Unit) }
+
+        composeTestRule.runOnIdle {
+            val webView = findWebView()
+            assertEquals(url, shadowOf(webView).lastLoadedUrl)
+            assertFalse(webView.settings.mediaPlaybackRequiresUserGesture)
+            assertEquals(0, shadowOf(webView).reloadInvocations)
+        }
+    }
+
+    private fun setFrontendScreenWithAutoPlay(
+        url: String,
+        autoPlayVideoEnabled: () -> Boolean?,
+        prepareUrlLoad: suspend (String) -> Unit = {},
+    ) {
+        composeTestRule.setContent {
+            FrontendScreenContent(
+                viewState = FrontendViewState.Content(serverId = 1, url = url),
+                getWebViewClient = { WebViewClient() },
+                webChromeClient = WebChromeClient(),
+                frontendJsCallback = FrontendJsBridge.noOp,
+                onBlockInsecureRetry = {},
+                onOpenExternalLink = {},
+                onBlockInsecureHelpClick = {},
+                onOpenSettings = {},
+                onChangeSecurityLevel = {},
+                onOpenLocationSettings = {},
+                onConfigureHomeNetwork = { _ -> },
+                onSecurityLevelHelpClick = {},
+                onShowSnackbar = { _, _ -> true },
+                onWebViewCreationFailed = {},
+                webViewSettings = autoPlayVideoEnabled()?.let { FrontendWebViewSettings(autoPlayVideo = it) },
+                prepareUrlLoad = prepareUrlLoad,
+            )
+        }
+    }
+
+    private fun findWebView(): WebView = checkNotNull(composeTestRule.activity.window.decorView.findWebView())
+
+    private fun View.findWebView(): WebView? = when (this) {
+        is WebView -> this
+        is ViewGroup -> children.firstNotNullOfOrNull { it.findWebView() }
+        else -> null
+    }
+
     private fun AndroidComposeTestRule<ActivityScenarioRule<HiltComponentActivity>, HiltComponentActivity>.setFrontendScreen(
         viewState: FrontendViewState,
         errorStateProvider: FrontendConnectionErrorStateProvider = FrontendConnectionErrorStateProvider.noOp,
@@ -687,7 +940,7 @@ class FrontendScreenTest {
                         serverId = 1,
                         url = "https://example.com",
                         error = error,
-                        actions = errorActions(error, isInternalConnection = false),
+                        actions = errorActions(error),
                     ),
                     errorStateProvider = FakeConnectionErrorStateProvider(
                         url = "https://example.com",
@@ -718,8 +971,7 @@ class FrontendScreenTest {
             // Error message should be displayed
             onNodeWithText(stringResource(commonR.string.webview_creation_failed)).assertIsDisplayed()
             // No refresh action for an unrecoverable error
-            onNodeWithText(stringResource(commonR.string.refresh_external)).assertDoesNotExist()
-            onNodeWithText(stringResource(commonR.string.refresh_internal)).assertDoesNotExist()
+            onNodeWithText(stringResource(commonR.string.refresh)).assertDoesNotExist()
             // Open Settings action should be displayed and dispatch GoToSettings
             onNodeWithText(stringResource(commonR.string.open_settings)).performScrollTo().performClick()
             assertEquals(ErrorActionIntent.GoToSettings, action)
@@ -1058,6 +1310,157 @@ class FrontendScreenTest {
         } else {
             node.assertDoesNotExist()
         }
+    }
+
+    @Test
+    fun `Given a server handling top insets when system bars are present then top inset is reported and webview is drawn behind the status bar`() {
+        val reportedInsets = mutableListOf<SafeAreaInsets>()
+        composeTestRule.apply {
+            setFrontendScreenWithSystemBars(
+                viewState = { contentState(serverHandleTopInsets = true) },
+                onSafeAreaInsetsChanged = { reportedInsets += it },
+            )
+
+            runOnIdle { assertEquals(safeAreaInsets(topPx = STATUS_BAR_HEIGHT_PX), reportedInsets.last()) }
+            onNodeWithTag(HA_WEBVIEW_TAG).assertTopPositionInRootIsEqualTo(0.dp)
+        }
+    }
+
+    @Test
+    fun `Given a server not handling top insets when system bars are present then top inset is reported as zero and webview is drawn below the status bar`() {
+        val reportedInsets = mutableListOf<SafeAreaInsets>()
+        composeTestRule.apply {
+            setFrontendScreenWithSystemBars(
+                viewState = { contentState(serverHandleTopInsets = false) },
+                onSafeAreaInsetsChanged = { reportedInsets += it },
+            )
+
+            runOnIdle { assertEquals(safeAreaInsets(topPx = 0), reportedInsets.last()) }
+            onNodeWithTag(HA_WEBVIEW_TAG).assertTopPositionInRootIsEqualTo(toDp(STATUS_BAR_HEIGHT_PX).dp)
+        }
+    }
+
+    @Test
+    fun `Given loading with system bars present when content of a server handling top insets is shown then top inset is reported`() {
+        val viewState = mutableStateOf<FrontendViewState>(
+            FrontendViewState.Loading(serverId = 1, url = "https://example.com"),
+        )
+        val reportedInsets = mutableListOf<SafeAreaInsets>()
+        composeTestRule.apply {
+            setFrontendScreenWithSystemBars(
+                viewState = { viewState.value },
+                onSafeAreaInsetsChanged = { reportedInsets += it },
+            )
+            runOnIdle { assertEquals(safeAreaInsets(topPx = 0), reportedInsets.last()) }
+
+            viewState.value = contentState(serverHandleTopInsets = true)
+
+            runOnIdle { assertEquals(safeAreaInsets(topPx = STATUS_BAR_HEIGHT_PX), reportedInsets.last()) }
+        }
+    }
+
+    @Test
+    fun `Given a server handling insets when the IME opens then the WebView shrinks by the keyboard height`() {
+        composeTestRule.apply {
+            setFrontendScreenWithSystemBars(
+                viewState = { contentState(serverHandleTopInsets = false) },
+                onSafeAreaInsetsChanged = {},
+            )
+
+            val rootBottom = onRoot().getUnclippedBoundsInRoot().bottom
+            val webViewBottomWithoutIme = onNodeWithTag(HA_WEBVIEW_TAG).getUnclippedBoundsInRoot().bottom
+            assertEquals(rootBottom.value, webViewBottomWithoutIme.value, POSITION_TOLERANCE_DP)
+
+            dispatchWindowInsets(imeHeightPx = IME_HEIGHT_PX)
+            waitForIdle()
+
+            val webViewBottomWithIme = onNodeWithTag(HA_WEBVIEW_TAG).getUnclippedBoundsInRoot().bottom
+            onNodeWithTag(HA_WEBVIEW_TAG).assertTopPositionInRootIsEqualTo(toDp(STATUS_BAR_HEIGHT_PX).dp)
+            assertEquals(
+                toDp(IME_HEIGHT_PX),
+                (webViewBottomWithoutIme - webViewBottomWithIme).value,
+                POSITION_TOLERANCE_DP,
+            )
+        }
+    }
+
+    @Test
+    fun `Given a server handling insets when the IME opens then the reported bottom inset drops to zero`() {
+        val reportedInsets = mutableListOf<SafeAreaInsets>()
+        composeTestRule.apply {
+            setFrontendScreenWithSystemBars(
+                viewState = { contentState(serverHandleTopInsets = false) },
+                onSafeAreaInsetsChanged = { reportedInsets += it },
+            )
+
+            runOnIdle { assertEquals(toDp(NAVIGATION_BAR_HEIGHT_PX), reportedInsets.last().bottom, POSITION_TOLERANCE_DP) }
+
+            dispatchWindowInsets(imeHeightPx = IME_HEIGHT_PX)
+            waitForIdle()
+
+            runOnIdle { assertEquals(0f, reportedInsets.last().bottom, POSITION_TOLERANCE_DP) }
+        }
+    }
+
+    private fun contentState(serverHandleTopInsets: Boolean) = FrontendViewState.Content(
+        serverId = 1,
+        url = "https://example.com",
+        serverHandleInsets = true,
+        serverHandleTopInsets = serverHandleTopInsets,
+    )
+
+    /** The insets expected from the system bars of [setFrontendScreenWithSystemBars], with the given top. */
+    private fun safeAreaInsets(topPx: Int) = SafeAreaInsets(
+        top = toDp(topPx),
+        bottom = toDp(NAVIGATION_BAR_HEIGHT_PX),
+        left = 0f,
+        right = 0f,
+    )
+
+    private fun toDp(px: Int): Float = pxToDp(px.toFloat(), composeTestRule.activity.resources.displayMetrics)
+
+    /**
+     * Renders [FrontendScreenContent] and dispatches a status bar and a navigation bar to the window,
+     * since Robolectric reports no system bars on its own.
+     */
+    private fun AndroidComposeTestRule<ActivityScenarioRule<HiltComponentActivity>, HiltComponentActivity>.setFrontendScreenWithSystemBars(
+        viewState: () -> FrontendViewState,
+        onSafeAreaInsetsChanged: (SafeAreaInsets) -> Unit,
+    ) {
+        setContent {
+            FrontendScreenContent(
+                viewState = viewState(),
+                getWebViewClient = { WebViewClient() },
+                webChromeClient = WebChromeClient(),
+                frontendJsCallback = FrontendJsBridge.noOp,
+                onBlockInsecureRetry = {},
+                onOpenExternalLink = {},
+                onBlockInsecureHelpClick = {},
+                onOpenSettings = {},
+                onChangeSecurityLevel = {},
+                onOpenLocationSettings = {},
+                onConfigureHomeNetwork = { _ -> },
+                onSecurityLevelHelpClick = {},
+                onShowSnackbar = { _, _ -> true },
+                onWebViewCreationFailed = {},
+                onSafeAreaInsetsChanged = onSafeAreaInsetsChanged,
+            )
+        }
+        dispatchWindowInsets()
+    }
+
+    private fun AndroidComposeTestRule<ActivityScenarioRule<HiltComponentActivity>, HiltComponentActivity>.dispatchWindowInsets(
+        imeHeightPx: Int = 0,
+    ) {
+        val builder = WindowInsetsCompat.Builder()
+            .setInsets(WindowInsetsCompat.Type.statusBars(), Insets.of(0, STATUS_BAR_HEIGHT_PX, 0, 0))
+            .setInsets(WindowInsetsCompat.Type.navigationBars(), Insets.of(0, 0, 0, NAVIGATION_BAR_HEIGHT_PX))
+        if (imeHeightPx > 0) {
+            builder
+                .setInsets(WindowInsetsCompat.Type.ime(), Insets.of(0, 0, 0, imeHeightPx))
+                .setVisible(WindowInsetsCompat.Type.ime(), true)
+        }
+        runOnUiThread { ViewCompat.dispatchApplyWindowInsets(activity.window.decorView, builder.build()) }
     }
 }
 

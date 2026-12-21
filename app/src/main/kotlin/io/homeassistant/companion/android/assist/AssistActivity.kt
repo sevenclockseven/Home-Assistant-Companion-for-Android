@@ -18,7 +18,7 @@ import androidx.lifecycle.lifecycleScope
 import dagger.hilt.android.AndroidEntryPoint
 import dagger.hilt.android.lifecycle.withCreationCallback
 import io.homeassistant.companion.android.BaseActivity
-import io.homeassistant.companion.android.assist.service.AssistVoiceInteractionService
+import io.homeassistant.companion.android.assist.service.WakeWordListeningUseCase
 import io.homeassistant.companion.android.assist.ui.AssistSheet
 import io.homeassistant.companion.android.common.assist.AssistViewModelBase
 import io.homeassistant.companion.android.common.compose.theme.HATheme
@@ -30,11 +30,18 @@ import io.homeassistant.companion.android.launch.intentLaunchWithNavigateTo
 import javax.inject.Inject
 import kotlinx.coroutines.launch
 
+private const val EXTRA_FROM_SYSTEM_ASSISTANT = "from_system_assistant"
+private val SYSTEM_ASSISTANT_ACTIONS =
+    listOf(Intent.ACTION_ASSIST, "android.intent.action.VOICE_ASSIST", Intent.ACTION_VOICE_COMMAND)
+
 @AndroidEntryPoint
 class AssistActivity : BaseActivity() {
 
     @Inject
     lateinit var audioStrategyFactory: AssistAudioStrategyFactory
+
+    @Inject
+    lateinit var wakeWordListeningUseCase: WakeWordListeningUseCase
 
     private val wakeWordPhrase: String? by lazy {
         intent.getStringExtra(EXTRA_FROM_WAKE_WORD_PHRASE)
@@ -64,6 +71,7 @@ class AssistActivity : BaseActivity() {
             startListening: Boolean = true,
             fromFrontend: Boolean = true,
             wakeWordPhrase: String? = null,
+            fromSystemAssistant: Boolean = false,
         ): Intent {
             return Intent(context, AssistActivity::class.java).apply {
                 putExtra(EXTRA_SERVER, serverId)
@@ -71,6 +79,7 @@ class AssistActivity : BaseActivity() {
                 putExtra(EXTRA_START_LISTENING, startListening)
                 putExtra(EXTRA_FROM_FRONTEND, fromFrontend)
                 putExtra(EXTRA_FROM_WAKE_WORD_PHRASE, wakeWordPhrase)
+                putExtra(EXTRA_FROM_SYSTEM_ASSISTANT, fromSystemAssistant)
             }
         }
     }
@@ -112,7 +121,7 @@ class AssistActivity : BaseActivity() {
                 } else {
                     null
                 },
-                wakeWordPhrase = intent.getStringExtra(EXTRA_FROM_WAKE_WORD_PHRASE),
+                launchTrigger = getLaunchTrigger(),
             )
         }
 
@@ -154,7 +163,7 @@ class AssistActivity : BaseActivity() {
                     },
                     onChangeInput = viewModel::onChangeInput,
                     onTextInput = viewModel::onTextInput,
-                    onMicrophoneInput = viewModel::onMicrophoneInput,
+                    onMicrophoneInput = { viewModel.onMicrophoneInput(AssistTrigger.ScreenUi) },
                     onHide = { finish() },
                 )
             }
@@ -173,12 +182,24 @@ class AssistActivity : BaseActivity() {
         viewModel.onPause()
     }
 
+    override fun onStop() {
+        super.onStop()
+        // Dismissals that bypass the sheet (Home, app switch, recents, screen lock) only stop the
+        // activity: without finishing it, its own wake word listener and pipeline keep running
+        // invisibly, swallow the next wake word, and the background listener is never resumed.
+        // Keep the activity while the microphone permission is still being requested, since that
+        // dialog also stops it.
+        if (!isChangingConfigurations && !isFinishing && hasRecordingPermission()) {
+            finish()
+        }
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         viewModel.onDestroy()
         // This is a safety net: if the listener did not properly start, we still want to
         // resume.
-        AssistVoiceInteractionService.resumeListening(this)
+        wakeWordListeningUseCase.resumeListening()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -186,7 +207,7 @@ class AssistActivity : BaseActivity() {
         this.intent = intent
 
         val isLocked = getSystemService<KeyguardManager>()?.isKeyguardLocked ?: false
-        viewModel.onNewIntent(intent, contextIsLocked == isLocked)
+        viewModel.onNewIntent(intent, contextIsLocked == isLocked, getLaunchTrigger())
         updateShowWhenLocked(isLocked)
     }
 
@@ -213,6 +234,22 @@ class AssistActivity : BaseActivity() {
         }
     }
 
+    private fun getLaunchTrigger(): AssistTrigger {
+        val wakeWordPhrase = intent.getStringExtra(EXTRA_FROM_WAKE_WORD_PHRASE)
+        return when {
+            wakeWordPhrase != null -> AssistTrigger.WakeWord(wakeWordPhrase)
+            intent.isSystemAssistantLaunch() -> AssistTrigger.SystemAssistant
+            else -> AssistTrigger.ScreenUi
+        }
+    }
+
     private fun hasRecordingPermission() =
         ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 }
+
+/**
+ * Whether Android launched the app as the device assistant (a gesture, button, headset, or voice
+ * command), rather than from a screen interface or the app's own wake word.
+ */
+internal fun Intent.isSystemAssistantLaunch(): Boolean =
+    getBooleanExtra(EXTRA_FROM_SYSTEM_ASSISTANT, false) || action in SYSTEM_ASSISTANT_ACTIONS

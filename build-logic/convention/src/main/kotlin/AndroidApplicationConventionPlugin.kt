@@ -23,6 +23,10 @@ private const val APPLICATION_ID = "io.homeassistant.companion.android"
  * The `versionName` defaults to `v` plus the current date and can be pinned to a pushed release
  * tag via the `RELEASE_TAG` Gradle property (`-PRELEASE_TAG=v...`).
  *
+ * The `debugExtraResDir` Gradle property adds a resource directory to the `debug` build type only.
+ * The E2E workflow uses it to build in the trust anchor of its per-run mTLS CA
+ * (see `.github/e2e/mtls/`); a build without the property is unchanged.
+ *
  * A `release` signing configuration is automatically created, signed with the `nestor.keystore`
  * file in the project root. The key credentials are read from the following environment
  * variables:
@@ -81,6 +85,10 @@ class AndroidApplicationConventionPlugin : Plugin<Project> {
                         isJniDebuggable = false
                         signingConfig = signingConfigs.getByName("release")
                     }
+                }
+
+                project.findProperty("debugExtraResDir")?.toString()?.takeIf { it.isNotBlank() }?.let { dir ->
+                    sourceSets.getByName("debug").res.srcDir(file(dir))
                 }
             }
         }

@@ -2,7 +2,6 @@ package io.homeassistant.companion.android.frontend
 
 import android.annotation.SuppressLint
 import android.net.Uri
-import android.view.MotionEvent
 import android.view.View
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
@@ -29,6 +28,8 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
@@ -43,6 +44,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -70,6 +72,7 @@ import io.homeassistant.companion.android.common.compose.theme.HADimens
 import io.homeassistant.companion.android.common.compose.theme.HAThemeForPreview
 import io.homeassistant.companion.android.common.compose.theme.LocalHAColorScheme
 import io.homeassistant.companion.android.common.compose.util.isLight
+import io.homeassistant.companion.android.common.data.prefs.NightModeTheme
 import io.homeassistant.companion.android.common.data.prefs.ScreenOrientation
 import io.homeassistant.companion.android.common.util.GestureDirection
 import io.homeassistant.companion.android.frontend.WebViewAction.ApplySafeAreaInsets.Companion.SafeAreaInsets
@@ -85,6 +88,7 @@ import io.homeassistant.companion.android.frontend.error.FrontendConnectionError
 import io.homeassistant.companion.android.frontend.error.FrontendConnectionErrorStateProvider
 import io.homeassistant.companion.android.frontend.filechooser.FileChooserEffect
 import io.homeassistant.companion.android.frontend.filechooser.FileChooserRequest
+import io.homeassistant.companion.android.frontend.gesture.FrontendSwipeListener
 import io.homeassistant.companion.android.frontend.improv.ui.ImprovOverlay
 import io.homeassistant.companion.android.frontend.insecure.BlockInsecureScreen
 import io.homeassistant.companion.android.frontend.js.FrontendJsBridge
@@ -96,7 +100,7 @@ import io.homeassistant.companion.android.loading.LoadingScreen
 import io.homeassistant.companion.android.onboarding.locationforsecureconnection.LocationForSecureConnectionScreen
 import io.homeassistant.companion.android.onboarding.locationforsecureconnection.LocationForSecureConnectionViewModel
 import io.homeassistant.companion.android.onboarding.locationforsecureconnection.LocationForSecureConnectionViewModelFactory
-import io.homeassistant.companion.android.util.OnSwipeListener
+import io.homeassistant.companion.android.util.HAWebViewClient
 import io.homeassistant.companion.android.util.compose.HAPreviews
 import io.homeassistant.companion.android.util.compose.media.player.HAMediaPlayer
 import io.homeassistant.companion.android.util.compose.webview.HAWebView
@@ -104,9 +108,6 @@ import io.homeassistant.companion.android.util.sensitive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import timber.log.Timber
-
-/** Minimum swipe velocity (pixels/second) to trigger a gesture action. */
-private const val MINIMUM_GESTURE_VELOCITY = 75f
 
 /** Duration of the loading overlay fade-out once the frontend is ready. */
 private const val LOADING_OVERLAY_FADE_OUT_MILLIS = 350
@@ -148,8 +149,9 @@ internal fun FrontendScreen(
     val pendingPermissionRequest by viewModel.pendingPermissionRequest.collectAsStateWithLifecycle()
     val pendingDialog by viewModel.pendingDialog.collectAsStateWithLifecycle()
     val pendingFileChooser by viewModel.pendingFileChooser.collectAsStateWithLifecycle()
-    val autoPlayVideoEnabled by viewModel.autoPlayVideoEnabled.collectAsStateWithLifecycle()
+    val webViewSettings by viewModel.webViewSettings.collectAsStateWithLifecycle()
     val webViewDebugEnabled by viewModel.webViewDebugEnabled.collectAsStateWithLifecycle()
+    val nightModeTheme by viewModel.nightModeTheme.collectAsStateWithLifecycle()
     val screenOrientation by viewModel.screenOrientation.collectAsStateWithLifecycle()
     val keepScreenOnEnabled by viewModel.keepScreenOnEnabled.collectAsStateWithLifecycle()
     val improvScanRequested by viewModel.improvScanRequested.collectAsStateWithLifecycle()
@@ -210,8 +212,9 @@ internal fun FrontendScreen(
         onImprovDismiss = viewModel::onImprovSheetDismissed,
         onBarcodeScanned = viewModel::onBarcodeScanned,
         onBarcodeCancelled = viewModel::onBarcodeCancelled,
-        autoPlayVideoEnabled = autoPlayVideoEnabled,
+        webViewSettings = webViewSettings,
         webViewDebugEnabled = webViewDebugEnabled,
+        nightModeTheme = nightModeTheme,
         screenOrientation = screenOrientation,
         keepScreenOnEnabled = keepScreenOnEnabled,
         onPipReadinessChanged = onPipReadinessChanged,
@@ -240,8 +243,9 @@ internal fun FrontendScreenContent(
     modifier: Modifier = Modifier,
     onErrorAction: (ErrorActionIntent) -> Unit = {},
     customView: View? = null,
-    autoPlayVideoEnabled: Boolean = false,
+    webViewSettings: FrontendWebViewSettings? = FrontendWebViewSettings(autoPlayVideo = false),
     webViewDebugEnabled: Boolean? = null,
+    nightModeTheme: NightModeTheme? = null,
     screenOrientation: ScreenOrientation = ScreenOrientation.SYSTEM,
     keepScreenOnEnabled: Boolean = false,
     pendingPermissionRequest: PermissionRequest? = null,
@@ -285,7 +289,7 @@ internal fun FrontendScreenContent(
         frontendJsCallback = frontendJsCallback,
         webViewActions = webViewActions,
         pendingFileChooser = pendingFileChooser,
-        autoPlayVideoEnabled = autoPlayVideoEnabled,
+        webViewSettings = webViewSettings,
         improvScanRequested = improvScanRequested,
         processImprovScanRequests = processImprovScanRequests,
         screenOrientation = screenOrientation,
@@ -293,11 +297,16 @@ internal fun FrontendScreenContent(
         onLeavingApp = onLeavingApp,
         statusBarColor = content?.statusBarColor ?: loadingSurfaceColor,
         navigationBarColor = content?.backgroundColor ?: loadingSurfaceColor,
+        serverHandleTopInsets = content?.serverHandleTopInsets ?: false,
         onSafeAreaInsetsChanged = onSafeAreaInsetsChanged,
         onScreenStartedChanged = onScreenStartedChanged,
     )
 
-    FrontendScreenHandlers(pendingPermissionRequest = pendingPermissionRequest, pendingDialog = pendingDialog)
+    FrontendScreenHandlers(
+        pendingPermissionRequest = pendingPermissionRequest,
+        pendingDialog = pendingDialog,
+        onOpenExternalLink = onOpenExternalLink,
+    )
 
     Box(modifier = modifier.fillMaxSize()) {
         // Always render WebView at base layer
@@ -308,8 +317,8 @@ internal fun FrontendScreenContent(
             onWebViewCreationFailed = onWebViewCreationFailed,
             onDownloadRequested = onDownloadRequested,
             onGesture = onGesture,
-            autoPlayVideoEnabled = autoPlayVideoEnabled,
             webViewDebugEnabled = webViewDebugEnabled,
+            nightModeTheme = nightModeTheme,
         )
 
         PipEligibleOverlays(
@@ -352,13 +361,18 @@ internal fun FrontendScreenContent(
 }
 
 @Composable
-private fun FrontendScreenHandlers(pendingPermissionRequest: PermissionRequest?, pendingDialog: FrontendDialog?) {
+private fun FrontendScreenHandlers(
+    pendingPermissionRequest: PermissionRequest?,
+    pendingDialog: FrontendDialog?,
+    onOpenExternalLink: suspend (Uri) -> Unit,
+) {
     PendingPermissionHandler(
         pendingRequest = pendingPermissionRequest,
     )
 
     PendingDialogHandler(
         pendingDialog = pendingDialog,
+        onOpenExternalLink = onOpenExternalLink,
     )
 }
 
@@ -371,7 +385,7 @@ private fun FrontendScreenEffects(
     frontendJsCallback: FrontendJsCallback,
     webViewActions: Flow<WebViewAction>,
     pendingFileChooser: FileChooserRequest?,
-    autoPlayVideoEnabled: Boolean,
+    webViewSettings: FrontendWebViewSettings?,
     improvScanRequested: Boolean,
     processImprovScanRequests: suspend () -> Unit,
     screenOrientation: ScreenOrientation,
@@ -379,6 +393,7 @@ private fun FrontendScreenEffects(
     onLeavingApp: (String?) -> Unit,
     statusBarColor: Color?,
     navigationBarColor: Color?,
+    serverHandleTopInsets: Boolean,
     onSafeAreaInsetsChanged: (SafeAreaInsets) -> Unit,
     onScreenStartedChanged: (Boolean) -> Unit,
 ) {
@@ -387,7 +402,10 @@ private fun FrontendScreenEffects(
         navigationBarColor = navigationBarColor,
     )
 
-    ReportSafeAreaInsetsEffect(onSafeAreaInsetsChanged = onSafeAreaInsetsChanged)
+    ReportSafeAreaInsetsEffect(
+        serverHandleTopInsets = serverHandleTopInsets,
+        onSafeAreaInsetsChanged = onSafeAreaInsetsChanged,
+    )
 
     ReportScreenStartedEffect(onScreenStartedChanged = onScreenStartedChanged)
 
@@ -403,7 +421,7 @@ private fun FrontendScreenEffects(
         prepareUrlLoad = prepareUrlLoad,
         frontendJsCallback = frontendJsCallback,
         webViewActions = webViewActions,
-        autoPlayVideoEnabled = autoPlayVideoEnabled,
+        webViewSettings = webViewSettings,
     )
 
     FileChooserEffect(
@@ -596,13 +614,14 @@ private fun SafeHAWebView(
     onWebViewCreated: (WebView) -> Unit,
     contentState: FrontendViewState.Content?,
     onWebViewCreationFailed: (Throwable) -> Unit,
-    autoPlayVideoEnabled: Boolean,
     webViewDebugEnabled: Boolean?,
+    nightModeTheme: NightModeTheme?,
     webChromeClient: WebChromeClient? = null,
     onDownloadRequested: (url: String, contentDisposition: String, mimetype: String) -> Unit = { _, _, _ -> },
     onGesture: (GestureDirection, Int) -> Unit = { _, _ -> },
 ) {
     val serverHandleInsets = contentState?.serverHandleInsets ?: false
+    val serverHandleTopInsets = contentState?.serverHandleTopInsets ?: false
     val insets = WindowInsets.safeDrawing
     val insetsPaddingValues = insets.asPaddingValues()
 
@@ -613,16 +632,15 @@ private fun SafeHAWebView(
     val backgroundColor = contentState?.backgroundColor ?: fallbackColor
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // The top is never drawn edge-to-edge: we always reserve and color the status bar strip.
-        // Before considering removal, https://github.com/home-assistant/frontend/issues/29125 and
-        // contrast with drawers (left/right status bar cannot be different colors) should be addressed.
-        statusBarColor.Overlay(
-            modifier = Modifier
-                .height(insetsPaddingValues.calculateTopPadding())
-                .fillMaxWidth()
-                // We don't want the status bar to color the left and right areas
-                .padding(insets.only(WindowInsetsSides.Horizontal).asPaddingValues()),
-        )
+        if (!serverHandleTopInsets) {
+            statusBarColor.Overlay(
+                modifier = Modifier
+                    .height(insetsPaddingValues.calculateTopPadding())
+                    .fillMaxWidth()
+                    // We don't want the status bar to color the left and right areas
+                    .padding(insets.only(WindowInsetsSides.Horizontal).asPaddingValues()),
+            )
+        }
 
         // Main content row with left/right safe areas
         Row(modifier = Modifier.weight(1f)) {
@@ -636,9 +654,10 @@ private fun SafeHAWebView(
             }
 
             HAWebView(
-                nightModeTheme = contentState?.nightModeTheme,
+                nightModeTheme = nightModeTheme,
                 modifier = Modifier
                     .weight(1f)
+                    .then(if (serverHandleInsets) Modifier.imePadding() else Modifier)
                     .background(Color.Transparent),
                 configure = {
                     configureForFrontend(
@@ -646,7 +665,6 @@ private fun SafeHAWebView(
                         onWebViewCreated = onWebViewCreated,
                         onDownloadRequested = onDownloadRequested,
                         onGesture = onGesture,
-                        autoPlayVideoEnabled = autoPlayVideoEnabled,
                     )
                 },
                 onWebViewCreationFailed = onWebViewCreationFailed,
@@ -683,9 +701,7 @@ private fun Color.Overlay(modifier: Modifier = Modifier) {
 /**
  * Applies the WebView configuration required to host the Home Assistant frontend
  *
- * The `ClickableViewAccessibility` lint is suppressed because the touch listener only observes
- * multi-pointer swipe gestures (returning `false` for every event) — clicks still flow through
- * the WebView's built-in handling, so overriding `performClick` would add no accessibility value.
+ * The touch listener observes swipes; the WebView continues to handle clicks and accessibility.
  */
 @SuppressLint("ClickableViewAccessibility")
 private fun WebView.configureForFrontend(
@@ -693,13 +709,10 @@ private fun WebView.configureForFrontend(
     onWebViewCreated: (WebView) -> Unit,
     onDownloadRequested: (url: String, contentDisposition: String, mimetype: String) -> Unit,
     onGesture: (GestureDirection, Int) -> Unit,
-    autoPlayVideoEnabled: Boolean,
 ) {
     onWebViewCreated(this)
 
     webChromeClient?.let { this.webChromeClient = it }
-
-    settings.mediaPlaybackRequiresUserGesture = !autoPlayVideoEnabled
 
     // Enable first-party cookies globally and third-party cookies for this WebView.
     // The Home Assistant frontend relies on third-party cookies for some integrations
@@ -713,29 +726,15 @@ private fun WebView.configureForFrontend(
         onDownloadRequested(url, contentDisposition, mimetype)
     }
 
-    setOnTouchListener(
-        object : OnSwipeListener(context) {
-            override fun onSwipe(
-                e1: MotionEvent,
-                e2: MotionEvent,
-                velocity: Float,
-                direction: GestureDirection,
-                pointerCount: Int,
-            ): Boolean {
-                if (pointerCount > 1 && velocity >= MINIMUM_GESTURE_VELOCITY) {
-                    onGesture(direction, pointerCount)
-                }
-                return false
-            }
-
-            override fun onMotionEventHandled(v: View?, event: MotionEvent?): Boolean = false
-        },
-    )
+    setOnTouchListener(FrontendSwipeListener(view = this, onGesture = onGesture))
 }
 
 /**
- * Handles WebView side effects: URL loading, [WebViewAction] dispatch, and reapplying the
- * "Autoplay video" preference (which requires a [WebView.reload] to take effect on the loaded page).
+ * Handles WebView side effects: URL loading, [WebViewAction] dispatch, and applying
+ * [webViewSettings].
+ *
+ * Nothing runs until [webViewSettings] is known (not null), so the URL is loaded with the settings
+ * applied and a cold start does not reload the page when the stored values arrive.
  */
 @Composable
 private fun WebViewEffects(
@@ -745,15 +744,22 @@ private fun WebViewEffects(
     prepareUrlLoad: suspend (String) -> Unit,
     frontendJsCallback: FrontendJsCallback,
     webViewActions: Flow<WebViewAction>,
-    autoPlayVideoEnabled: Boolean,
+    webViewSettings: FrontendWebViewSettings?,
 ) {
-    if (webView != null) {
+    if (webView != null && webViewSettings != null) {
+        val currentWebViewSettings by rememberUpdatedState(webViewSettings)
         LaunchedEffect(webView, url) {
-            webView.webViewClient = getWebViewClient()
+            val webViewClient = getWebViewClient()
+            webView.webViewClient = webViewClient
+            // Every listener must be registered before loadUrl to avoid a native crash.
+            // See https://issues.chromium.org/issues/573671233.
+            if (webViewClient is HAWebViewClient) webViewClient.historyObserver?.observe(webView)
             frontendJsCallback.attachToWebView(webView)
             // Must run after the WebViewClient is set and before loadUrl, see
             // FrontendViewModel.prepareUrlLoad.
             prepareUrlLoad(url)
+            // Current value, not the one captured at launch: it can change while prepareUrlLoad suspends.
+            webView.applyFrontendSettings(currentWebViewSettings)
             Timber.v("Load url ${sensitive(url)}")
             webView.loadUrl(url)
         }
@@ -767,11 +773,9 @@ private fun WebViewEffects(
                 action.run(webView)
             }
         }
-        LaunchedEffect(autoPlayVideoEnabled, webView) {
-            val target = !autoPlayVideoEnabled
-            if (webView.settings.mediaPlaybackRequiresUserGesture == target) return@LaunchedEffect
-            webView.settings.mediaPlaybackRequiresUserGesture = target
-            webView.reload()
+        LaunchedEffect(webViewSettings, webView) {
+            val changed = webView.applyFrontendSettings(webViewSettings)
+            if (changed && webView.url != null) webView.reload()
         }
     }
 }
@@ -858,18 +862,19 @@ private fun SystemBarsAppearanceEffect(statusBarColor: Color?, navigationBarColo
  * for edge-to-edge layout. Reading window insets is a UI concern, so only the reporting lives here.
  */
 @Composable
-private fun ReportSafeAreaInsetsEffect(onSafeAreaInsetsChanged: (SafeAreaInsets) -> Unit) {
+private fun ReportSafeAreaInsetsEffect(
+    serverHandleTopInsets: Boolean,
+    onSafeAreaInsetsChanged: (SafeAreaInsets) -> Unit,
+) {
     val insets = WindowInsets.systemBars.union(WindowInsets.displayCutout)
+    val imeInsets = WindowInsets.ime
     val density = LocalDensity.current
     val displayMetrics = LocalResources.current.displayMetrics
     val layoutDirection = LocalLayoutDirection.current
 
-    // The app already reserves and colors the status bar strip itself (see SafeHAWebView), so the
-    // frontend must not add its own top inset — otherwise the top spacing would be applied twice.
-    // Kept 0 until the frontend can go edge-to-edge at the top.
-    // https://github.com/home-assistant/frontend/issues/29125
-    val top = 0f
-    val bottom = pxToDp(insets.getBottom(density).toFloat(), displayMetrics)
+    val top = if (serverHandleTopInsets) pxToDp(insets.getTop(density).toFloat(), displayMetrics) else 0f
+    val bottomPx = (insets.getBottom(density) - imeInsets.getBottom(density)).coerceAtLeast(0)
+    val bottom = pxToDp(bottomPx.toFloat(), displayMetrics)
     val left = pxToDp(insets.getLeft(density, layoutDirection).toFloat(), displayMetrics)
     val right = pxToDp(insets.getRight(density, layoutDirection).toFloat(), displayMetrics)
 
@@ -974,6 +979,7 @@ private fun FrontendBarcodeOverlay(
     )
 }
 
+@SuppressLint("MissingOnRenderProcessGone")
 @HAPreviews
 @Composable
 private fun FrontendScreenLoadingPreview() {
@@ -1000,6 +1006,7 @@ private fun FrontendScreenLoadingPreview() {
     }
 }
 
+@SuppressLint("MissingOnRenderProcessGone")
 @HAPreviews
 @Composable
 private fun FrontendScreenErrorPreview() {
@@ -1031,6 +1038,7 @@ private fun FrontendScreenErrorPreview() {
     }
 }
 
+@SuppressLint("MissingOnRenderProcessGone")
 @HAPreviews
 @Composable
 private fun FrontendScreenInsecurePreview() {
@@ -1058,6 +1066,7 @@ private fun FrontendScreenInsecurePreview() {
     }
 }
 
+@SuppressLint("MissingOnRenderProcessGone")
 @HAPreviews
 @Composable
 private fun FrontendScreenSecurityLevelRequiredPreview() {

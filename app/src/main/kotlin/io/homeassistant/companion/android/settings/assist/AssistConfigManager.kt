@@ -4,7 +4,7 @@ import android.Manifest
 import android.content.Context
 import androidx.annotation.RequiresPermission
 import dagger.hilt.android.qualifiers.ApplicationContext
-import io.homeassistant.companion.android.assist.service.AssistVoiceInteractionService
+import io.homeassistant.companion.android.assist.service.WakeWordListeningUseCase
 import io.homeassistant.companion.android.assist.wakeword.MicroWakeWordModelConfig
 import io.homeassistant.companion.android.common.data.prefs.PrefsRepository
 import io.homeassistant.companion.android.common.util.FailFast
@@ -51,11 +51,22 @@ interface AssistConfigManager {
      */
     @RequiresPermission(Manifest.permission.RECORD_AUDIO)
     suspend fun setSelectedWakeWordModel(model: MicroWakeWordModelConfig)
+
+    /**
+     * Returns whether a chime plays when Assist starts listening without the user tapping the screen.
+     */
+    suspend fun isListeningChimeEnabled(): Boolean
+
+    /**
+     * Sets whether a chime plays when Assist starts listening without the user tapping the screen.
+     */
+    suspend fun setListeningChimeEnabled(enabled: Boolean)
 }
 
 class AssistConfigManagerImpl @Inject constructor(
-    @ApplicationContext private val context: Context,
+    @ApplicationContext context: Context,
     private val prefsRepository: PrefsRepository,
+    private val wakeWordListeningUseCase: WakeWordListeningUseCase,
 ) : AssistConfigManager {
 
     private val models = SuspendLazy { MicroWakeWordModelConfig.loadAvailableModels(context) }
@@ -70,7 +81,7 @@ class AssistConfigManagerImpl @Inject constructor(
     override suspend fun setWakeWordEnabled(enabled: Boolean) {
         prefsRepository.setWakeWordEnabled(enabled)
         if (!enabled) {
-            AssistVoiceInteractionService.stopListening(context)
+            wakeWordListeningUseCase.stopListening()
             return
         }
 
@@ -84,7 +95,7 @@ class AssistConfigManagerImpl @Inject constructor(
             }
             prefsRepository.setSelectedWakeWord(defaultModel.wakeWord)
         }
-        AssistVoiceInteractionService.startListening(context)
+        wakeWordListeningUseCase.startListening()
     }
 
     override suspend fun getSelectedWakeWordModel(): MicroWakeWordModelConfig? {
@@ -98,7 +109,13 @@ class AssistConfigManagerImpl @Inject constructor(
         prefsRepository.setSelectedWakeWord(model.wakeWord)
 
         if (model.wakeWord != previousWakeWord && prefsRepository.isWakeWordEnabled()) {
-            AssistVoiceInteractionService.startListening(context)
+            wakeWordListeningUseCase.startListening()
         }
+    }
+
+    override suspend fun isListeningChimeEnabled(): Boolean = prefsRepository.isAssistListeningChimeEnabled()
+
+    override suspend fun setListeningChimeEnabled(enabled: Boolean) {
+        prefsRepository.setAssistListeningChimeEnabled(enabled)
     }
 }

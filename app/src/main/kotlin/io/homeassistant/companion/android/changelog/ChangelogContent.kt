@@ -2,7 +2,7 @@ package io.homeassistant.companion.android.changelog
 
 import io.homeassistant.companion.android.common.R as commonR
 import io.homeassistant.companion.android.frontend.navigation.WidgetType
-import io.homeassistant.companion.android.sensors.DynamicColorSensorManager
+import io.homeassistant.companion.android.sensors.FoldableSensorManager
 import io.homeassistant.companion.android.sensors.HealthConnectSensorManager
 import io.homeassistant.companion.android.settings.SettingsActivity
 
@@ -17,93 +17,73 @@ import io.homeassistant.companion.android.settings.SettingsActivity
 internal val currentChangelog = Changelog(
     new = listOf(
         ChangelogEntry(
-            contentRes = commonR.string.changelog_entry_assistant_volume_sensor,
-            platforms = setOf(ChangelogPlatform.APP, ChangelogPlatform.AUTOMOTIVE, ChangelogPlatform.WEAR),
-        ),
-        ChangelogEntry(
-            contentRes = commonR.string.changelog_entry_assistant_volume_command,
-            platforms = setOf(ChangelogPlatform.APP, ChangelogPlatform.AUTOMOTIVE),
-        ),
-        ChangelogEntry(
-            contentRes = commonR.string.changelog_entry_health_connect_sleep_stages,
-            platforms = setOf(ChangelogPlatform.APP),
-            action = ChangelogAction.OpenSettings(
-                SettingsActivity.Deeplink.Sensor(HealthConnectSensorManager.sleepDuration.id),
-            ),
-            actionRequiresPlatform = true,
-        ),
-        ChangelogEntry(
-            contentRes = commonR.string.changelog_entry_gesture_action,
+            contentRes = commonR.string.changelog_entry_edge_gestures,
             platforms = setOf(ChangelogPlatform.APP, ChangelogPlatform.AUTOMOTIVE),
             action = ChangelogAction.OpenSettings(SettingsActivity.Deeplink.Gestures),
         ),
         ChangelogEntry(
-            contentRes = commonR.string.changelog_entry_tonal_palette_sensor,
+            contentRes = commonR.string.changelog_entry_assist_listening_chime,
             platforms = setOf(ChangelogPlatform.APP),
-            action = ChangelogAction.OpenSettings(
-                SettingsActivity.Deeplink.Sensor(DynamicColorSensorManager.tonalPaletteSensor.id),
-            ),
+            action = ChangelogAction.OpenSettings(SettingsActivity.Deeplink.AssistSettings),
             actionRequiresPlatform = true,
         ),
         ChangelogEntry(
-            contentRes = commonR.string.changelog_entry_native_media_controls,
-            platforms = setOf(ChangelogPlatform.APP),
-            action = ChangelogAction.OpenSettings(SettingsActivity.Deeplink.MediaControls),
+            contentRes = commonR.string.changelog_entry_two_way_audio,
+            platforms = setOf(ChangelogPlatform.APP, ChangelogPlatform.AUTOMOTIVE),
         ),
         ChangelogEntry(
-            contentRes = commonR.string.changelog_entry_matter_share,
+            contentRes = commonR.string.changelog_entry_hinge_status_sensor,
             platforms = setOf(ChangelogPlatform.APP),
+            action = ChangelogAction.OpenSensor(FoldableSensorManager.hingeStatus.id),
+        ),
+        ChangelogEntry(
+            contentRes = commonR.string.changelog_entry_progress_style_notifications,
+            platforms = setOf(ChangelogPlatform.APP),
+            action = ChangelogAction.OpenUrl(
+                "https://companion.home-assistant.io/docs/notifications/notifications-basic#styling-the-progress-bar",
+            ),
+        ),
+        ChangelogEntry(
+            contentRes = commonR.string.changelog_entry_thermostat_tile_power,
+            platforms = setOf(ChangelogPlatform.WEAR),
+        ),
+        ChangelogEntry(
+            contentRes = commonR.string.changelog_entry_total_active_calories_burned,
+            platforms = setOf(ChangelogPlatform.APP),
+            action = ChangelogAction.OpenSensor(HealthConnectSensorManager.totalActiveCaloriesBurned.id),
         ),
     ),
     improved = listOf(
         ChangelogEntry(
-            contentRes = commonR.string.changelog_entry_health_connect,
-            platforms = setOf(ChangelogPlatform.APP, ChangelogPlatform.AUTOMOTIVE),
-        ),
-        ChangelogEntry(
-            contentRes = commonR.string.changelog_entry_assist,
-            platforms = setOf(ChangelogPlatform.APP, ChangelogPlatform.AUTOMOTIVE),
-            action = ChangelogAction.OpenAssist,
-        ),
-        ChangelogEntry(
-            contentRes = commonR.string.changelog_entry_entity_widgets,
+            contentRes = commonR.string.changelog_entry_thread_store,
             platforms = setOf(ChangelogPlatform.APP),
-            action = ChangelogAction.OpenWidgetConfig(WidgetType.Entity),
+            requiresFlavor = ChangelogFlavor.FULL,
         ),
         ChangelogEntry(
-            contentRes = commonR.string.changelog_entry_media_player_widgets,
-            platforms = setOf(ChangelogPlatform.APP),
-            action = ChangelogAction.OpenWidgetConfig(WidgetType.MediaPlayer),
-        ),
-        ChangelogEntry(
-            contentRes = commonR.string.changelog_entry_template_widgets,
-            platforms = setOf(ChangelogPlatform.APP),
-            action = ChangelogAction.OpenWidgetConfig(WidgetType.Template),
-        ),
-        ChangelogEntry(
-            contentRes = commonR.string.changelog_entry_todo_widgets,
+            contentRes = commonR.string.changelog_entry_todo_widget_due_dates,
             platforms = setOf(ChangelogPlatform.APP),
             action = ChangelogAction.OpenWidgetConfig(WidgetType.Todo),
+            actionRequiresPlatform = true,
         ),
         ChangelogEntry(
-            contentRes = commonR.string.changelog_entry_tiles,
-            platforms = setOf(ChangelogPlatform.APP),
-            action = ChangelogAction.OpenSettings(SettingsActivity.Deeplink.QSTile()),
-        ),
-        ChangelogEntry(
-            contentRes = commonR.string.changelog_entry_matter_commissioning,
-            platforms = setOf(ChangelogPlatform.APP),
+            contentRes = commonR.string.changelog_entry_wear_shortcuts_tile,
+            platforms = setOf(ChangelogPlatform.WEAR),
         ),
         ChangelogEntry(
             contentRes = commonR.string.changelog_entry_chinese_sync,
             platforms = setOf(ChangelogPlatform.APP, ChangelogPlatform.AUTOMOTIVE, ChangelogPlatform.WEAR),
         ),
-        ChangelogEntry(
-            contentRes = commonR.string.changelog_entry_file_picker,
-            platforms = setOf(ChangelogPlatform.APP, ChangelogPlatform.AUTOMOTIVE),
-        ),
     ),
     fixed = listOf(
+        ChangelogEntry(
+            contentRes = commonR.string.changelog_entry_fix_media_player_widget,
+            platforms = setOf(ChangelogPlatform.APP),
+            action = ChangelogAction.OpenWidgetConfig(WidgetType.MediaPlayer),
+        ),
+        ChangelogEntry(
+            contentRes = commonR.string.changelog_entry_fix_notification_icon_color,
+            platforms = setOf(ChangelogPlatform.APP),
+        ),
         ChangelogEntry(
             contentRes = commonR.string.changelog_entry_bug_fixes,
             platforms = setOf(ChangelogPlatform.APP, ChangelogPlatform.AUTOMOTIVE, ChangelogPlatform.WEAR),

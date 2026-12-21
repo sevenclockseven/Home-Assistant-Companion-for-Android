@@ -15,6 +15,7 @@ import dagger.hilt.android.testing.HiltTestApplication
 import dagger.hilt.android.testing.UninstallModules
 import io.homeassistant.companion.android.common.R as commonR
 import io.homeassistant.companion.android.common.data.servers.ServerManager
+import io.homeassistant.companion.android.common.data.servers.ServerUpdater
 import io.homeassistant.companion.android.database.server.Server
 import io.homeassistant.companion.android.database.server.ServerConnectionInfo
 import io.homeassistant.companion.android.database.server.ServerSessionInfo
@@ -24,6 +25,7 @@ import io.homeassistant.companion.android.onboarding.BaseOnboardingNavigationTes
 import io.homeassistant.companion.android.onboarding.sethomenetwork.navigation.SetHomeNetworkRoute
 import io.homeassistant.companion.android.testing.unit.stringResource
 import io.homeassistant.companion.android.util.compose.navigateToUri
+import io.homeassistant.companion.android.util.compose.performTwoQuickClicks
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.mockk
@@ -100,6 +102,21 @@ internal class LocationForSecureConnectionNavigationTest : BaseOnboardingNavigat
     }
 
     @Test
+    fun `Given SetHomeNetwork when clicking back twice quickly then show LocationForSecureConnection`() {
+        testNavigation {
+            navController.navigateToLocationForSecureConnection(42)
+            goToSetHomeNetwork()
+
+            onNodeWithContentDescription(stringResource(commonR.string.navigate_up)).performTwoQuickClicks()
+            waitForIdle()
+
+            assertTrue(
+                navController.currentBackStackEntry?.destination?.hasRoute<LocationForSecureConnectionRoute>() == true,
+            )
+        }
+    }
+
+    @Test
     fun `Given LocationForSecureConnection when choosing less secure option then onboarding completes`() {
         testNavigation {
             navController.navigateToLocationForSecureConnection(42)
@@ -135,8 +152,11 @@ internal class LocationForSecureConnectionNavigationTest : BaseOnboardingNavigat
                 user = ServerUserInfo(),
             )
         }
-        coEvery { serverManager.updateServer(any()) } answers {
-            allowInsecureConnection = firstArg<Server>().connection.allowInsecureConnection
+        coEvery { serverManager.updateServer(42, any()) } coAnswers {
+            val current = checkNotNull(serverManager.getServer(42))
+            allowInsecureConnection = ServerUpdater(current)
+                .apply(secondArg<ServerUpdater.() -> Unit>())
+                .connection.allowInsecureConnection
         }
     }
 

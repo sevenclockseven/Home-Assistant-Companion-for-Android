@@ -2,11 +2,14 @@ package io.homeassistant.companion.android.frontend.matterthread
 
 import android.app.Activity
 import android.content.IntentSender
+import android.net.Uri
 import androidx.activity.result.ActivityResult
 import app.cash.turbine.test
+import io.homeassistant.companion.android.common.R as commonR
 import io.homeassistant.companion.android.common.data.HomeAssistantVersion
 import io.homeassistant.companion.android.common.data.servers.ServerManager
 import io.homeassistant.companion.android.database.server.Server
+import io.homeassistant.companion.android.frontend.dialog.ConfirmButtons
 import io.homeassistant.companion.android.frontend.dialog.FrontendDialogManager
 import io.homeassistant.companion.android.frontend.externalbus.FrontendExternalBusRepository
 import io.homeassistant.companion.android.frontend.externalbus.incoming.MatterShareDevicePayload
@@ -20,13 +23,17 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.mockkStatic
+import io.mockk.unmockkStatic
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
+import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertInstanceOf
+import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
@@ -63,6 +70,18 @@ class FrontendMatterThreadHandlerTest {
         serverManager = serverManager,
     )
 
+    @BeforeEach
+    fun setUp() {
+        // Uri.parse is a stub returning null in plain JVM tests; the handler uses it for the docs link.
+        mockkStatic(Uri::class)
+        every { Uri.parse(any()) } returns mockk()
+    }
+
+    @AfterEach
+    fun tearDown() {
+        unmockkStatic(Uri::class)
+    }
+
     private fun givenServerVersion(version: HomeAssistantVersion?) {
         val server: Server = mockk {
             every { this@mockk.version } returns version
@@ -71,7 +90,7 @@ class FrontendMatterThreadHandlerTest {
     }
 
     @Test
-    fun `Given Matter Ready result when onStartMatterCommissioning then emits LaunchIntent`() = runTest {
+    fun `Given Matter Ready result when onStartMatterCommissioning then sends LaunchIntent`() = runTest {
         val intent: IntentSender = mockk()
         coEvery { matterManager.prepareMatterDeviceCommissioning() } returns MatterManager.CommissioningResult.Ready(intent)
         val handler = createHandler()
@@ -86,7 +105,24 @@ class FrontendMatterThreadHandlerTest {
     }
 
     @Test
-    fun `Given Matter Error result when onStartMatterCommissioning then emits MatterError snackbar event`() = runTest {
+    fun `Given LaunchIntent sent before collecting when collecting then it is delivered once`() = runTest {
+        val intent: IntentSender = mockk()
+        coEvery { matterManager.prepareMatterDeviceCommissioning() } returns MatterManager.CommissioningResult.Ready(intent)
+        val handler = createHandler()
+
+        handler.onStartMatterCommissioning()
+
+        handler.events.test {
+            val event = assertInstanceOf(FrontendMatterThreadHandler.Event.LaunchIntent::class.java, awaitItem())
+            assertEquals(intent, event.intentSender)
+        }
+        handler.events.test {
+            expectNoEvents()
+        }
+    }
+
+    @Test
+    fun `Given Matter Error result when onStartMatterCommissioning then sends MatterError snackbar event`() = runTest {
         coEvery { matterManager.prepareMatterDeviceCommissioning() } returns
             MatterManager.CommissioningResult.Error(IllegalStateException("nope"))
         val handler = createHandler()
@@ -103,7 +139,7 @@ class FrontendMatterThreadHandlerTest {
     }
 
     @Test
-    fun `Given commissionMatterDevice throws when onStartMatterCommissioning then emits MatterError snackbar event`() = runTest {
+    fun `Given commissionMatterDevice throws when onStartMatterCommissioning then sends MatterError snackbar event`() = runTest {
         coEvery { matterManager.prepareMatterDeviceCommissioning() } throws IllegalStateException("boom")
         val handler = createHandler()
 
@@ -124,10 +160,12 @@ class FrontendMatterThreadHandlerTest {
         every { matterManager.parseCommissioningIntentResult(any()) } returns
             MatterManager.CommissioningRequestResult.Success(deviceName = "Kitchen light")
         val handler = createHandler()
-        // Drive the handler to the awaiting-intent-result state.
-        handler.onStartMatterCommissioning()
 
         handler.events.test {
+            // Starting the flow asks the screen to launch the Play Services intent first
+            handler.onStartMatterCommissioning()
+            assertInstanceOf(FrontendMatterThreadHandler.Event.LaunchIntent::class.java, awaitItem())
+
             handler.onMatterThreadIntentResult(ActivityResult(Activity.RESULT_OK, null))
             expectNoEvents()
         }
@@ -136,14 +174,17 @@ class FrontendMatterThreadHandlerTest {
     }
 
     @Test
-    fun `Given Matter is in-flight and commissioning failed on old server when onMatterThreadIntentResult then reports failure and emits MatterCancelled snackbar`() = runTest {
+    fun `Given Matter is in-flight and commissioning failed on old server when onMatterThreadIntentResult then reports failure and sends MatterCancelled snackbar`() = runTest {
         coEvery { matterManager.prepareMatterDeviceCommissioning() } returns MatterManager.CommissioningResult.Ready(mockk())
         every { matterManager.parseCommissioningIntentResult(any()) } returns MatterManager.CommissioningRequestResult.Failed
         givenServerVersion(HomeAssistantVersion(2026, 6, 0))
         val handler = createHandler()
-        handler.onStartMatterCommissioning()
 
         handler.events.test {
+            // Starting the flow asks the screen to launch the Play Services intent first
+            handler.onStartMatterCommissioning()
+            assertInstanceOf(FrontendMatterThreadHandler.Event.LaunchIntent::class.java, awaitItem())
+
             launch { handler.onMatterThreadIntentResult(ActivityResult(Activity.RESULT_CANCELED, null)) }
             val event = assertInstanceOf(FrontendMatterThreadHandler.Event.ShowSnackbar::class.java, awaitItem())
 
@@ -162,9 +203,12 @@ class FrontendMatterThreadHandlerTest {
         every { matterManager.parseCommissioningIntentResult(any()) } returns MatterManager.CommissioningRequestResult.Failed
         givenServerVersion(HomeAssistantVersion(2026, 7, 0))
         val handler = createHandler()
-        handler.onStartMatterCommissioning()
 
         handler.events.test {
+            // Starting the flow asks the screen to launch the Play Services intent first
+            handler.onStartMatterCommissioning()
+            assertInstanceOf(FrontendMatterThreadHandler.Event.LaunchIntent::class.java, awaitItem())
+
             handler.onMatterThreadIntentResult(ActivityResult(Activity.RESULT_CANCELED, null))
             expectNoEvents()
         }
@@ -184,7 +228,7 @@ class FrontendMatterThreadHandlerTest {
     }
 
     @Test
-    fun `Given Thread Ready result when onImportThreadCredentials then emits LaunchIntent`() = runTest {
+    fun `Given Thread Ready result when onImportThreadCredentials then sends LaunchIntent`() = runTest {
         val intent: IntentSender = mockk()
         coEvery { threadManager.exportPreferredDataset(any()) } returns ThreadManager.SyncResult.OnlyOnDevice(exportIntent = intent)
         val handler = createHandler()
@@ -218,7 +262,7 @@ class FrontendMatterThreadHandlerTest {
     }
 
     @Test
-    fun `Given Thread AppUnsupported result when onImportThreadCredentials then emits ThreadError snackbar event`() = runTest {
+    fun `Given Thread AppUnsupported result when onImportThreadCredentials then sends ThreadError snackbar event`() = runTest {
         coEvery { threadManager.exportPreferredDataset(any()) } returns ThreadManager.SyncResult.AppUnsupported
         val handler = createHandler()
 
@@ -235,7 +279,7 @@ class FrontendMatterThreadHandlerTest {
     }
 
     @Test
-    fun `Given exportThreadCredentials throws when onImportThreadCredentials then emits ThreadError snackbar event`() = runTest {
+    fun `Given exportThreadCredentials throws when onImportThreadCredentials then sends ThreadError snackbar event`() = runTest {
         coEvery { threadManager.exportPreferredDataset(any()) } throws IllegalStateException("boom")
         val handler = createHandler()
 
@@ -265,13 +309,16 @@ class FrontendMatterThreadHandlerTest {
     }
 
     @Test
-    fun `Given Thread is in-flight and sendThreadDatasetExportResult returns name when onMatterThreadIntentResult then emits ThreadSuccess snackbar`() = runTest {
+    fun `Given Thread is in-flight and sendThreadDatasetExportResult returns name when onMatterThreadIntentResult then sends ThreadSuccess snackbar`() = runTest {
         coEvery { threadManager.exportPreferredDataset(any()) } returns ThreadManager.SyncResult.OnlyOnDevice(exportIntent = mockk())
         coEvery { threadManager.sendThreadDatasetExportResult(any(), any()) } returns "My Thread Network"
         val handler = createHandler()
-        handler.onImportThreadCredentials(serverId = 42)
 
         handler.events.test {
+            // Starting the flow asks the screen to launch the Play Services intent first
+            handler.onImportThreadCredentials(serverId = 42)
+            assertInstanceOf(FrontendMatterThreadHandler.Event.LaunchIntent::class.java, awaitItem())
+
             launch { handler.onMatterThreadIntentResult(ActivityResult(Activity.RESULT_OK, null)) }
             val event = assertInstanceOf(FrontendMatterThreadHandler.Event.ShowSnackbar::class.java, awaitItem())
 
@@ -298,13 +345,16 @@ class FrontendMatterThreadHandlerTest {
     }
 
     @Test
-    fun `Given Thread is in-flight and sendThreadDatasetExportResult throws when onMatterThreadIntentResult then emits ThreadError snackbar`() = runTest {
+    fun `Given Thread is in-flight and sendThreadDatasetExportResult throws when onMatterThreadIntentResult then sends ThreadError snackbar`() = runTest {
         coEvery { threadManager.exportPreferredDataset(any()) } returns ThreadManager.SyncResult.OnlyOnDevice(exportIntent = mockk())
         coEvery { threadManager.sendThreadDatasetExportResult(any(), any()) } throws IllegalStateException("boom")
         val handler = createHandler()
-        handler.onImportThreadCredentials(serverId = 1)
 
         handler.events.test {
+            // Starting the flow asks the screen to launch the Play Services intent first
+            handler.onImportThreadCredentials(serverId = 1)
+            assertInstanceOf(FrontendMatterThreadHandler.Event.LaunchIntent::class.java, awaitItem())
+
             launch { handler.onMatterThreadIntentResult(ActivityResult(Activity.RESULT_OK, null)) }
             val event = assertInstanceOf(FrontendMatterThreadHandler.Event.ShowSnackbar::class.java, awaitItem())
 
@@ -434,6 +484,190 @@ class FrontendMatterThreadHandlerTest {
         private fun givenSharingInFlight(outcome: MatterManager.SharingRequestResult) {
             coEvery { matterManager.prepareDeviceSharing(any()) } returns MatterManager.CommissioningResult.Ready(mockk())
             every { matterManager.parseSharingIntentResult(any()) } returns outcome
+        }
+    }
+
+    @Nested
+    inner class StoreThreadCredentials {
+
+        private val tlv = byteArrayOf(1, 2, 3)
+        private val borderAgentId = "0123456789abcdef0123456789abcdef"
+
+        private fun givenStoreReady(outcome: ThreadManager.PreflightOutcome) {
+            every { threadManager.appSupportsThread() } returns true
+            every { threadManager.networkNameFromTlv(tlv) } returns "MyNetwork"
+            coEvery { threadManager.predictPreferredOutcome(tlv) } returns outcome
+        }
+
+        private suspend fun store(handler: FrontendMatterThreadHandler = createHandler()) {
+            handler.onStoreThreadCredentialsInPlatformKeychain(serverId = 1, borderAgentId = borderAgentId, tlv = tlv)
+        }
+
+        @Test
+        fun `Given app without Thread support when storing then shows unsupported and does not add`() = runTest {
+            every { threadManager.appSupportsThread() } returns false
+
+            store()
+
+            coVerify {
+                dialogManager.showInformation(commonR.string.thread_store_unsupported, moreInfoUrl = any())
+            }
+            coVerify(exactly = 0) { threadManager.addCredentialToDevice(any(), any(), any()) }
+        }
+
+        @Test
+        fun `Given no border agent ID when storing then informs and does not predict or add`() = runTest {
+            givenStoreReady(ThreadManager.PreflightOutcome.LikelyToBecomePreferred)
+
+            createHandler().onStoreThreadCredentialsInPlatformKeychain(serverId = 1, borderAgentId = null, tlv = tlv)
+
+            coVerify {
+                dialogManager.showInformation(commonR.string.thread_store_no_border_agent_id, moreInfoUrl = any())
+            }
+            coVerify(exactly = 0) { threadManager.predictPreferredOutcome(any()) }
+            coVerify(exactly = 0) { threadManager.addCredentialToDevice(any(), any(), any()) }
+        }
+
+        @Test
+        fun `Given credential already preferred when storing then informs and does not add`() = runTest {
+            givenStoreReady(ThreadManager.PreflightOutcome.AlreadyPreferred)
+
+            store()
+
+            coVerify {
+                dialogManager.showInformation(
+                    commonR.string.thread_store_already_preferred,
+                    "MyNetwork",
+                    moreInfoUrl = any(),
+                )
+            }
+            coVerify(exactly = 0) { threadManager.addCredentialToDevice(any(), any(), any()) }
+        }
+
+        @Test
+        fun `Given user declines the preflight confirmation when storing then does not add`() = runTest {
+            givenStoreReady(ThreadManager.PreflightOutcome.LikelyToBecomePreferred)
+            coEvery {
+                dialogManager.showConfirm(commonR.string.thread_store_likely_preferred, "MyNetwork", moreInfoUrl = any(), buttons = ConfirmButtons.YesNo)
+            } returns false
+
+            store()
+
+            coVerify(exactly = 0) { threadManager.addCredentialToDevice(any(), any(), any()) }
+        }
+
+        @Test
+        fun `Given user confirms and credential becomes preferred when storing then reports preferred`() = runTest {
+            givenStoreReady(ThreadManager.PreflightOutcome.LikelyToBecomePreferred)
+            coEvery {
+                dialogManager.showConfirm(commonR.string.thread_store_likely_preferred, "MyNetwork", moreInfoUrl = any(), buttons = ConfirmButtons.YesNo)
+            } returns true
+            coEvery { threadManager.addCredentialToDevice(1, tlv, borderAgentId) } returns
+                ThreadManager.AddCredentialResult.Preferred
+
+            store()
+
+            coVerify {
+                dialogManager.showInformation(
+                    commonR.string.thread_store_added_preferred,
+                    "MyNetwork",
+                    moreInfoUrl = any(),
+                )
+            }
+        }
+
+        @Test
+        fun `Given adding the credential fails when storing then reports the failure`() = runTest {
+            givenStoreReady(ThreadManager.PreflightOutcome.Unknown)
+            coEvery {
+                dialogManager.showConfirm(commonR.string.thread_store_unknown_preferred, "MyNetwork", moreInfoUrl = any(), buttons = ConfirmButtons.YesNo)
+            } returns true
+            coEvery { threadManager.addCredentialToDevice(1, tlv, borderAgentId) } throws
+                IllegalStateException("add boom")
+
+            store()
+
+            coVerify {
+                dialogManager.showInformation(
+                    commonR.string.thread_store_failed,
+                    "MyNetwork",
+                    "add boom",
+                    moreInfoUrl = any(),
+                )
+            }
+        }
+
+        @Test
+        fun `Given adding the credential fails without a message when storing then reports the exception type`() = runTest {
+            givenStoreReady(ThreadManager.PreflightOutcome.Unknown)
+            coEvery {
+                dialogManager.showConfirm(commonR.string.thread_store_unknown_preferred, "MyNetwork", moreInfoUrl = any(), buttons = ConfirmButtons.YesNo)
+            } returns true
+            coEvery { threadManager.addCredentialToDevice(1, tlv, borderAgentId) } throws IllegalStateException()
+
+            store()
+
+            coVerify {
+                dialogManager.showInformation(
+                    commonR.string.thread_store_failed,
+                    "MyNetwork",
+                    "IllegalStateException",
+                    moreInfoUrl = any(),
+                )
+            }
+        }
+
+        @Test
+        fun `Given the preflight check throws when storing then reports the failure with the network name`() = runTest {
+            every { threadManager.appSupportsThread() } returns true
+            every { threadManager.networkNameFromTlv(tlv) } returns "MyNetwork"
+            coEvery { threadManager.predictPreferredOutcome(tlv) } throws IllegalStateException("preflight boom")
+
+            store()
+
+            coVerify {
+                dialogManager.showInformation(
+                    commonR.string.thread_store_failed,
+                    "MyNetwork",
+                    "preflight boom",
+                    moreInfoUrl = any(),
+                )
+            }
+            coVerify(exactly = 0) { threadManager.addCredentialToDevice(any(), any(), any()) }
+        }
+
+        @Test
+        fun `Given an unexpected error and an unreadable network name when storing then reports an invalid payload`() = runTest {
+            every { threadManager.appSupportsThread() } throws IllegalStateException("boom")
+            every { threadManager.networkNameFromTlv(tlv) } returns null
+
+            store()
+
+            coVerify {
+                dialogManager.showInformation(commonR.string.thread_store_invalid_payload, moreInfoUrl = any())
+            }
+        }
+
+        @Test
+        fun `Given store flow awaiting confirmation when a stale intent result arrives then other flows stay blocked`() = runTest {
+            givenStoreReady(ThreadManager.PreflightOutcome.Unknown)
+            coEvery {
+                dialogManager.showConfirm(
+                    commonR.string.thread_store_unknown_preferred,
+                    "MyNetwork",
+                    moreInfoUrl = any(),
+                    buttons = ConfirmButtons.YesNo,
+                )
+            } coAnswers { awaitCancellation() }
+            val handler = createHandler()
+            val storeJob = launch { store(handler) }
+            advanceUntilIdle()
+
+            handler.onMatterThreadIntentResult(ActivityResult(Activity.RESULT_OK, null))
+            handler.onStartMatterCommissioning()
+
+            coVerify(exactly = 0) { matterManager.prepareMatterDeviceCommissioning() }
+            storeJob.cancel()
         }
     }
 

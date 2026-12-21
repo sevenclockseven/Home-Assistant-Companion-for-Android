@@ -6,7 +6,6 @@ import org.gradle.kotlin.dsl.apply
 import org.gradle.kotlin.dsl.dependencies
 import org.gradle.kotlin.dsl.exclude
 import org.gradle.kotlin.dsl.getByType
-import org.gradle.kotlin.dsl.project
 
 /**
  * This convention plugin has been created to avoid duplicating dependencies
@@ -27,6 +26,7 @@ class AndroidApplicationDependenciesConventionPlugin : Plugin<Project> {
                 dependencies {
                     "implementation"(project(":common"))
                     "implementation"(project(":microwakeword"))
+                    "implementation"(project(":webrtc"))
 
                     "implementation"(libs.blurView)
                     "implementation"(libs.haze)
@@ -67,13 +67,14 @@ class AndroidApplicationDependenciesConventionPlugin : Plugin<Project> {
 
                     "implementation"(libs.biometric)
                     "implementation"(libs.webkit)
+                    "implementation"(libs.androidx.window)
 
                     "implementation"(libs.bundles.media3)
                     "fullImplementation"(libs.media3.datasource.cronet)
                     "minimalImplementation"(libs.media3.datasource.cronet) {
                         exclude(group = "com.google.android.gms", module = "play-services-cronet")
                     }
-                    "minimalImplementation"(libs.cronet.embedded)
+                    "minimalImplementation"(libs.cronet.bundled)
 
                     "implementation"(libs.compose.animation)
                     "implementation"(libs.compose.material)

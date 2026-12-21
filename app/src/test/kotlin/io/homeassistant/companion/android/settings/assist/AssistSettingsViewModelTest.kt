@@ -1,6 +1,7 @@
 package io.homeassistant.companion.android.settings.assist
 
 import android.content.Intent
+import io.homeassistant.companion.android.assist.service.WakeWordListeningUseCase
 import io.homeassistant.companion.android.testing.unit.MainDispatcherJUnit5Extension
 import io.homeassistant.companion.android.util.microWakeWordModelConfigs
 import io.mockk.coEvery
@@ -21,6 +22,8 @@ import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertNull
 import org.junit.jupiter.api.extension.ExtendWith
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @ExtendWith(MainDispatcherJUnit5Extension::class)
@@ -28,6 +31,7 @@ class AssistSettingsViewModelTest {
 
     private val defaultAssistantManager: DefaultAssistantManager = mockk(relaxed = true)
     private val assistConfigManager: AssistConfigManager = mockk(relaxed = true)
+    private val wakeWordListeningUseCase = WakeWordListeningUseCase()
 
     private lateinit var viewModel: AssistSettingsViewModel
 
@@ -43,6 +47,7 @@ class AssistSettingsViewModelTest {
         return AssistSettingsViewModel(
             defaultAssistantManager = defaultAssistantManager,
             assistConfigManager = assistConfigManager,
+            wakeWordListeningUseCase = wakeWordListeningUseCase,
         )
     }
 
@@ -169,6 +174,35 @@ class AssistSettingsViewModelTest {
     }
 
     @Nested
+    inner class ListeningChimeTest {
+
+        @ParameterizedTest
+        @ValueSource(booleans = [true, false])
+        fun `Given chime preference when initialized then load it in state`(enabled: Boolean) = runTest {
+            coEvery { assistConfigManager.isListeningChimeEnabled() } returns enabled
+
+            viewModel = createViewModel()
+            runCurrent()
+
+            assertEquals(enabled, viewModel.uiState.value.isListeningChimeEnabled)
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = [true, false])
+        fun `Given chime toggled when onToggleListeningChime then save and update state`(enabled: Boolean) = runTest {
+            coEvery { assistConfigManager.isListeningChimeEnabled() } returns !enabled
+            viewModel = createViewModel()
+            runCurrent()
+
+            viewModel.onToggleListeningChime(enabled)
+            runCurrent()
+
+            assertEquals(enabled, viewModel.uiState.value.isListeningChimeEnabled)
+            coVerify { assistConfigManager.setListeningChimeEnabled(enabled) }
+        }
+    }
+
+    @Nested
     inner class ToggleWakeWordTest {
 
         @Test
@@ -268,12 +302,12 @@ class AssistSettingsViewModelTest {
         }
 
         @Test
-        fun `Given testing when onWakeWordDetected then show detected and reset after debounce`() = runTest {
+        fun `Given testing when wake word detected then show detected and reset after debounce`() = runTest {
             viewModel = createViewModel()
             runCurrent()
 
             viewModel.setTestingWakeWord(true)
-            viewModel.onWakeWordDetected()
+            wakeWordListeningUseCase.notifyWakeWordDetected()
             runCurrent()
 
             assertTrue(viewModel.uiState.value.wakeWordDetected)
@@ -285,11 +319,11 @@ class AssistSettingsViewModelTest {
         }
 
         @Test
-        fun `Given not testing when onWakeWordDetected then ignore detection`() = runTest {
+        fun `Given not testing when wake word detected then ignore detection`() = runTest {
             viewModel = createViewModel()
             runCurrent()
 
-            viewModel.onWakeWordDetected()
+            wakeWordListeningUseCase.notifyWakeWordDetected()
             runCurrent()
 
             assertFalse(viewModel.uiState.value.wakeWordDetected)

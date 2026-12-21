@@ -1,7 +1,7 @@
 package io.homeassistant.companion.android.settings.assist
 
 import android.content.Context
-import io.homeassistant.companion.android.assist.service.AssistVoiceInteractionService
+import io.homeassistant.companion.android.assist.service.WakeWordListeningUseCase
 import io.homeassistant.companion.android.assist.wakeword.MicroWakeWordModelConfig
 import io.homeassistant.companion.android.common.data.prefs.PrefsRepository
 import io.homeassistant.companion.android.common.util.FailFast
@@ -9,7 +9,6 @@ import io.homeassistant.companion.android.util.microWakeWordModelConfigs
 import io.mockk.Runs
 import io.mockk.coEvery
 import io.mockk.coVerify
-import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
 import io.mockk.mockkObject
@@ -23,23 +22,23 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertNull
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 
 class AssistConfigManagerTest {
 
     private val context: Context = mockk(relaxed = true)
     private val prefsRepository: PrefsRepository = mockk(relaxed = true)
+    private val wakeWordListeningUseCase: WakeWordListeningUseCase = mockk(relaxed = true)
     private lateinit var manager: AssistConfigManagerImpl
 
     @BeforeEach
     fun setUp() {
         mockkObject(MicroWakeWordModelConfig.Companion)
-        mockkObject(AssistVoiceInteractionService.Companion)
 
         coEvery { MicroWakeWordModelConfig.loadAvailableModels(any()) } returns microWakeWordModelConfigs
-        every { AssistVoiceInteractionService.startListening(any()) } just Runs
-        every { AssistVoiceInteractionService.stopListening(any()) } just Runs
 
-        manager = AssistConfigManagerImpl(context, prefsRepository)
+        manager = AssistConfigManagerImpl(context, prefsRepository, wakeWordListeningUseCase)
     }
 
     @AfterEach
@@ -91,6 +90,27 @@ class AssistConfigManagerTest {
     }
 
     @Nested
+    inner class ListeningChimeTest {
+
+        @ParameterizedTest
+        @ValueSource(booleans = [true, false])
+        fun `Given chime preference when isListeningChimeEnabled then return stored value`(enabled: Boolean) = runTest {
+            coEvery { prefsRepository.isAssistListeningChimeEnabled() } returns enabled
+
+            assertEquals(enabled, manager.isListeningChimeEnabled())
+        }
+
+        @Test
+        fun `Given false when setListeningChimeEnabled then save preference`() = runTest {
+            coEvery { prefsRepository.setAssistListeningChimeEnabled(any()) } just Runs
+
+            manager.setListeningChimeEnabled(false)
+
+            coVerify { prefsRepository.setAssistListeningChimeEnabled(false) }
+        }
+    }
+
+    @Nested
     inner class SetWakeWordEnabledTest {
 
         @Test
@@ -101,8 +121,8 @@ class AssistConfigManagerTest {
             manager.setWakeWordEnabled(true)
 
             coVerify { prefsRepository.setWakeWordEnabled(true) }
-            coVerify { AssistVoiceInteractionService.startListening(context) }
-            coVerify(exactly = 0) { AssistVoiceInteractionService.stopListening(any()) }
+            coVerify { wakeWordListeningUseCase.startListening() }
+            coVerify(exactly = 0) { wakeWordListeningUseCase.stopListening() }
             coVerify(exactly = 0) { prefsRepository.setSelectedWakeWord(any()) }
         }
 
@@ -115,14 +135,14 @@ class AssistConfigManagerTest {
             manager.setWakeWordEnabled(true)
 
             coVerify { prefsRepository.setSelectedWakeWord("Okay Nabu") }
-            coVerify { AssistVoiceInteractionService.startListening(context) }
+            coVerify { wakeWordListeningUseCase.startListening() }
         }
 
         @Test
         fun `Given no model selected and Okay Nabu unavailable when enabling then auto-select first available model`() = runTest {
             val modelsWithoutOkayNabu = microWakeWordModelConfigs.filter { it.wakeWord != "Okay Nabu" }
             coEvery { MicroWakeWordModelConfig.loadAvailableModels(any()) } returns modelsWithoutOkayNabu
-            manager = AssistConfigManagerImpl(context, prefsRepository)
+            manager = AssistConfigManagerImpl(context, prefsRepository, wakeWordListeningUseCase)
 
             coEvery { prefsRepository.setWakeWordEnabled(any()) } just Runs
             coEvery { prefsRepository.getSelectedWakeWord() } returns null
@@ -131,13 +151,13 @@ class AssistConfigManagerTest {
             manager.setWakeWordEnabled(true)
 
             coVerify { prefsRepository.setSelectedWakeWord("Hey Jarvis") }
-            coVerify { AssistVoiceInteractionService.startListening(context) }
+            coVerify { wakeWordListeningUseCase.startListening() }
         }
 
         @Test
         fun `Given no model selected and no models available when enabling then does not start listening`() = runTest {
             coEvery { MicroWakeWordModelConfig.loadAvailableModels(any()) } returns emptyList()
-            manager = AssistConfigManagerImpl(context, prefsRepository)
+            manager = AssistConfigManagerImpl(context, prefsRepository, wakeWordListeningUseCase)
 
             coEvery { prefsRepository.setWakeWordEnabled(any()) } just Runs
             coEvery { prefsRepository.getSelectedWakeWord() } returns null
@@ -149,7 +169,7 @@ class AssistConfigManagerTest {
 
             assertTrue(failFastTriggered)
             coVerify(exactly = 0) { prefsRepository.setSelectedWakeWord(any()) }
-            coVerify(exactly = 0) { AssistVoiceInteractionService.startListening(any()) }
+            coVerify(exactly = 0) { wakeWordListeningUseCase.startListening() }
         }
 
         @Test
@@ -159,8 +179,8 @@ class AssistConfigManagerTest {
             manager.setWakeWordEnabled(false)
 
             coVerify { prefsRepository.setWakeWordEnabled(false) }
-            coVerify { AssistVoiceInteractionService.stopListening(context) }
-            coVerify(exactly = 0) { AssistVoiceInteractionService.startListening(any()) }
+            coVerify { wakeWordListeningUseCase.stopListening() }
+            coVerify(exactly = 0) { wakeWordListeningUseCase.startListening() }
         }
     }
 
@@ -207,7 +227,7 @@ class AssistConfigManagerTest {
             manager.setSelectedWakeWordModel(microWakeWordModelConfigs[1])
 
             coVerify { prefsRepository.setSelectedWakeWord("Hey Jarvis") }
-            coVerify { AssistVoiceInteractionService.startListening(context) }
+            coVerify { wakeWordListeningUseCase.startListening() }
         }
 
         @Test
@@ -219,7 +239,7 @@ class AssistConfigManagerTest {
             manager.setSelectedWakeWordModel(microWakeWordModelConfigs[1])
 
             coVerify { prefsRepository.setSelectedWakeWord("Hey Jarvis") }
-            coVerify(exactly = 0) { AssistVoiceInteractionService.startListening(any()) }
+            coVerify(exactly = 0) { wakeWordListeningUseCase.startListening() }
         }
 
         @Test
@@ -231,7 +251,7 @@ class AssistConfigManagerTest {
             manager.setSelectedWakeWordModel(microWakeWordModelConfigs[0])
 
             coVerify { prefsRepository.setSelectedWakeWord("Okay Nabu") }
-            coVerify(exactly = 0) { AssistVoiceInteractionService.startListening(any()) }
+            coVerify(exactly = 0) { wakeWordListeningUseCase.startListening() }
         }
     }
 }

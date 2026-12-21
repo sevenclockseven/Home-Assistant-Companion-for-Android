@@ -159,6 +159,22 @@ internal class PermissionManager @Inject constructor(
     }
 
     /**
+     * Ensures the app has the microphone permission.
+     *
+     * @return `true` immediately when it has permission, otherwise enqueues a
+     *          [PermissionRequest.Microphone], suspends until the user responds, and returns whether
+     *          they granted it.
+     */
+    suspend fun checkMicrophonePermission(): Boolean {
+        if (permissionChecker.hasPermission(Manifest.permission.RECORD_AUDIO)) return true
+
+        Timber.d("Microphone permission required, awaiting user response")
+        return queue.awaitResult { onResult ->
+            PermissionRequest.Microphone(onResult = onResult)
+        }
+    }
+
+    /**
      * Drives the full permission flow for the Improv Wi-Fi onboarding session.
      *
      * Returns `true` immediately when every permission in [requiredPermissions] is already
@@ -212,7 +228,11 @@ internal class PermissionManager @Inject constructor(
 
         val status = assessWebViewPermissions(request)
         if (status.toBeGranted.isEmpty()) {
-            autoGrantWebViewResources(request, status.alreadyGranted)
+            // Nothing needs the user, so grant any already-granted resources without showing UI.
+            if (status.alreadyGranted.isNotEmpty()) {
+                Timber.d("Auto-granting WebView resources: ${status.alreadyGranted}")
+                request.grant(status.alreadyGranted.toTypedArray())
+            }
             return
         }
         val grantedPermissions = queue.awaitResult { onResult ->
@@ -248,16 +268,6 @@ internal class PermissionManager @Inject constructor(
     }
 
     /**
-     * Grants [alreadyGranted] resources without showing UI, or returns silently when there is
-     * nothing to grant.
-     */
-    private fun autoGrantWebViewResources(request: WebViewPermissionRequest, alreadyGranted: List<String>) {
-        if (alreadyGranted.isEmpty()) return
-        Timber.d("Auto-granting WebView resources: $alreadyGranted")
-        request.grant(alreadyGranted.toTypedArray())
-    }
-
-    /**
      * Combines previously-granted resources from [status] with the resources the user has just
      * approved and resolves the original [request] in a single grant/deny call.
      */
@@ -283,18 +293,21 @@ internal class PermissionManager @Inject constructor(
     /**
      * Persists the notification permission result.
      *
-     * When granted on the minimal flavor (no FCM), enables websocket-based notifications.
+     * On the minimal flavor (no FCM), the persistent connection is the only way to receive
+     * notifications and is on by default, so the answer is stored explicitly: granted enables it,
+     * denied disables it.
      * Always marks the prompt as answered so it is not shown again for this server.
      */
     private suspend fun onNotificationPermissionResult(serverId: Int, granted: Boolean) {
-        if (granted && !fcmSupport) {
-            settingsDao.insert(
-                Setting(
+        if (!fcmSupport) {
+            val websocketSetting = if (granted) WebsocketSetting.ALWAYS else WebsocketSetting.NEVER
+            val setting = settingsDao.get(serverId)?.copy(websocketSetting = websocketSetting)
+                ?: Setting(
                     id = serverId,
-                    websocketSetting = WebsocketSetting.ALWAYS,
+                    websocketSetting = websocketSetting,
                     sensorUpdateFrequency = SensorUpdateFrequencySetting.NORMAL,
-                ),
-            )
+                )
+            settingsDao.insert(setting)
         }
         serverManager.integrationRepository(serverId).setAskNotificationPermission(false)
     }
