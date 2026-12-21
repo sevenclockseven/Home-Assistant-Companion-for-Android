@@ -5,9 +5,6 @@ plugins {
     alias(libs.plugins.homeassistant.android.flavor)
     alias(libs.plugins.homeassistant.android.dependencies)
     alias(libs.plugins.kotlin.parcelize)
-    alias(libs.plugins.screenshot)
-    alias(libs.plugins.hilt)
-    alias(libs.plugins.compose.compiler)
     alias(libs.plugins.firebase.crashlytics)
 }
 
@@ -44,11 +41,6 @@ android {
         // Until we fully migrate to Material3 this lint issue is too verbose https://github.com/home-assistant/android/issues/5420
         disable += listOf("UsingMaterialAndMaterial3Libraries")
     }
-    experimentalProperties["android.experimental.enableScreenshotTest"] = true
-
-    screenshotTests {
-        imageDifferenceThreshold = 0.00025f // 0.025%
-    }
 }
 
 aboutLibraries {
@@ -63,8 +55,6 @@ dependencies {
     "fullImplementation"(libs.car.projected)
     ksp(project(":provides-sensor-processor"))
     //"fullImplementation"(libs.amap)
-
-    screenshotTestImplementation(libs.compose.uiTooling)
 }
 
 // Disable to fix memory leak and be compatible with the configuration cache.
